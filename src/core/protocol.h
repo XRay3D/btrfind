@@ -8,7 +8,8 @@
 //   {op:"sum", id, tag, ranges:[[from, to), ...]}  — размер выделенного
 //   {op:"status"}
 // Демон -> клиент:
-//   {op:"result", id, total, ms, bytes, files, dirs, error?}
+//   {op:"result", id, total, ms, bytes, files, dirs, busy:[путь тома, ...], error?}
+//      busy — тома, индекс которых сейчас обновляется: результат по ним неполный
 //   {op:"sum", id, tag, bytes, files, dirs}
 //   {op:"rows", id, from, rows:[[name, dir, size, mtime, isdir, btime, mode, uid, gid], ...]}
 //   {op:"status", volumes:[{path, subvol, uuid, entries, state, generation}], version}

@@ -93,7 +93,8 @@ Volume* Daemon::add_volume(const std::string& path, bool from_mount) {
     FsUuid uuid{};
     std::string err;
     if (!stat_at(fd, ".", st) || st.a.ino != BTRFS_FIRST_FREE_OBJECTID || !get_subvol_info(fd, si, err) ||
-        !fs_uuid(fd, uuid, err) || find_volume(uuid, si.treeid)) {
+        !fs_uuid(fd, uuid, err) || find_volume(uuid, si.treeid) || (!from_mount && si.snapshot)) {
+        // Вложенные снимки (Timeshift, snapper) не индексируем: каждый — полная копия системы.
         close(fd);
         return nullptr;
     }
@@ -109,6 +110,7 @@ Volume* Daemon::add_volume(const std::string& path, bool from_mount) {
         std::unique_lock lk(volumes_mu);
         volumes.push_back(std::make_unique<Volume>(uint32_t(volumes.size()), path, uuid, si.treeid, device, st.dev, fd));
         v = volumes.back().get();
+        v->stop = &stopping_;
         from_mount_.push_back(from_mount);
         busy_.push_back(0);
     }
@@ -120,6 +122,9 @@ Volume* Daemon::add_volume(const std::string& path, bool from_mount) {
 void Daemon::discover() {
     for (const auto& m : mounts_) {
         if (m.fstype != "btrfs") continue;
+        // Временные служебные монтирования (Timeshift монтирует верхний подтом в /run/timeshift/…
+        // на время копирования) не индексируем; съёмные носители в /run/media — индексируем.
+        if (path_within(m.mountpoint, "/run") && !path_within(m.mountpoint, "/run/media")) continue;
         bool known = false;
         for (auto& v : volumes)
             if (v->path == m.mountpoint && v->state != VolState::Removed) known = true;
@@ -273,6 +278,7 @@ void Daemon::mounts_changed() {
 
 void Daemon::shutdown() {
     save_timer_.stop();
+    stopping_ = true;  // идущий догон прервётся, не дожидаясь конца
     maint_.waitForDone();
     save_all(true);
 }

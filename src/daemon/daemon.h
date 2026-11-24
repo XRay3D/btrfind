@@ -11,6 +11,7 @@
 #include <QThreadPool>
 #include <QTimer>
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <shared_mutex>
@@ -72,6 +73,7 @@ private:
     std::vector<bool> from_mount_;
     std::vector<char> busy_;  // задача тома в очереди/выполняется
     bool live_ok_ = true;     // fanotify доступен
+    std::atomic<bool> stopping_{false};
 };
 
 }  // namespace bx

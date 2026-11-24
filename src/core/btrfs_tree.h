@@ -24,6 +24,7 @@ struct SubvolInfo {
     uint64_t parent_id = 0;
     uint64_t generation = 0;  // транзакция последнего изменения дерева подтома
     std::string name;
+    bool snapshot = false;  // снимок другого подтома (есть parent_uuid), например Timeshift/snapper
 };
 
 bool get_subvol_info(int fd, SubvolInfo& out, std::string& err);

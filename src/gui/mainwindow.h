@@ -117,6 +117,7 @@ private:
     qint64 total_ = 0, totalBytes_ = 0, totalFiles_ = 0, totalDirs_ = 0;
     double ms_ = 0;
     QString error_;
+    QStringList busy_;  // тома, индекс которых обновляется: результат по ним неполный
     qint64 sumTag_ = 0;
     qint64 selCount_ = 0, selBytes_ = -1, selFiles_ = 0, selDirs_ = 0;
 };

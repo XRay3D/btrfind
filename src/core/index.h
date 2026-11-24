@@ -72,6 +72,26 @@ public:
     uint32_t add(uint32_t parent, std::string_view name, const Attrs& a);
     void remove_subtree(uint32_t idx);
     void remove_children(uint32_t dir);
+    // Удалить детей dir, для которых gone(child) == true, за один проход по списку детей.
+    template <class Pred>
+    size_t remove_children_if(uint32_t dir, Pred gone) {
+        size_t n = 0;
+        uint32_t* link = &entries[dir].first_child;
+        while (*link != kNone) {
+            const uint32_t c = *link;
+            if (gone(c)) {
+                *link = entries[c].next_sibling;
+                entries[c].parent = kNone;
+                entries[c].next_sibling = kNone;
+                kill_subtree(c);
+                ++n;
+            } else {
+                link = &entries[c].next_sibling;
+            }
+        }
+        if (n) ++version;
+        return n;
+    }
     void move(uint32_t idx, uint32_t new_parent, std::string_view new_name);
     void set_attrs(uint32_t idx, const Attrs& a);
     uint32_t find_child(uint32_t parent, std::string_view name) const;

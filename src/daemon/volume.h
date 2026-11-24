@@ -31,7 +31,9 @@ public:
     const int fd;  // корень подтома
 
     Index index;                      // защищён mu
-    mutable std::shared_mutex mu;
+    // С таймаутом: поиск и события не ждут бесконечно, пока догон/скан держит индекс.
+    mutable std::shared_timed_mutex mu;
+    const std::atomic<bool>* stop = nullptr;  // флаг остановки демона (прерывает догон)
     std::atomic<VolState> state{VolState::Pending};
     std::atomic<uint64_t> generation{0};  // все изменения до этой транзакции отражены в индексе
     std::atomic<bool> privileged{true};   // доступны ioctl дерева (root)

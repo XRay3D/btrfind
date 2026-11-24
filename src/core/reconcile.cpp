@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <unordered_map>
 #include <unordered_set>
 
 namespace bx {
@@ -42,11 +43,16 @@ void Reconciler::reconcile_name(uint32_t dir, int dirfd, std::string_view name) 
         }
         return;
     }
-    add_or_update(dir, dirfd, name, st, 0);
+    (void)dirfd;
+    add_or_update(dir, name, st, 0);
 }
 
-void Reconciler::add_or_update(uint32_t dir, int dirfd, std::string_view name, const FsStat& st, uint64_t d_ino) {
-    uint32_t child = ix_.find_child(dir, name);
+void Reconciler::add_or_update(uint32_t dir, std::string_view name, const FsStat& st, uint64_t d_ino, uint32_t child) {
+    // Подсказка из таблицы могла устареть (запись переименована/перенесена в этой же сверке).
+    if (child != kFind && child != kNone &&
+        !(ix_.alive(child) && ix_.entries[child].parent == dir && ix_.name(child) == name))
+        child = kFind;
+    if (child == kFind) child = ix_.find_child(dir, name);
 
     if (st.a.dir && !(st.dev == dev_)) {
         if (st.mount_root) {  // точка монтирования другой ФС/подтома
@@ -90,7 +96,6 @@ void Reconciler::add_or_update(uint32_t dir, int dirfd, std::string_view name, c
         }
         const uint32_t idx = ix_.add(dir, name, st.a);
         ++stats.added;
-        (void)dirfd;
         fill_dir(idx);
     } else {
         ix_.add(dir, name, st.a);
@@ -100,17 +105,22 @@ void Reconciler::add_or_update(uint32_t dir, int dirfd, std::string_view name, c
 
 void Reconciler::fill_dir(uint32_t root) {
     std::vector<uint32_t> stack{root};
-    while (!stack.empty()) {
+    while (!stack.empty() && !stopped()) {
         const uint32_t idx = stack.back();
         stack.pop_back();
         if (!ix_.alive(idx)) continue;
         const int fd = open_dir(idx);
         if (fd < 0) continue;
         ++stats.dirs_listed;
+        // Обычно каталог новый и пустой; если в индексе уже есть дети — не добавлять их повторно.
+        std::unordered_set<std::string> existing;
+        for (uint32_t c = ix_.entries[idx].first_child; c != kNone; c = ix_.entries[c].next_sibling)
+            existing.emplace(ix_.name(c));
         list_dir(fd, [&](const char* nm, uint64_t d_ino, unsigned char) {
+            if (stopped()) return;
             FsStat st;
             if (!stat_at(fd, nm, st) || !st.exists) return;
-            if (ix_.find_child(idx, nm) != kNone) return;  // уже есть (повторный обход)
+            if (!existing.empty() && existing.count(nm)) return;
             if (st.a.dir && !(st.dev == dev_)) {
                 if (st.mount_root) add_mountpoint(idx, nm, st.a, d_ino);
                 return;
@@ -132,31 +142,34 @@ void Reconciler::rescan_dirs(const std::vector<uint32_t>& dirs) {
 
     // Фаза 1: добавления, обновления, переносы.
     for (uint32_t d : dirs) {
+        if (stopped()) return;
         if (!ix_.alive(d) || !ix_.is_dir(d) || (ix_.entries[d].flags & kMountpoint)) continue;
         const int fd = open_dir(d);
         if (fd < 0) continue;  // каталог исчез — его удалит сверка родителя
         ++stats.dirs_listed;
         FsStat self;
         if (stat_at(fd, ".", self) && self.exists) ix_.set_attrs(d, self.a);
+        // Дети по имени — таблицей (поиск по списку для большого каталога был бы квадратичным).
+        std::unordered_map<std::string, uint32_t> children;
+        for (uint32_t c = ix_.entries[d].first_child; c != kNone; c = ix_.entries[c].next_sibling)
+            children.emplace(ix_.name(c), c);
         Listing l{d, {}};
         const bool ok = list_dir(fd, [&](const char* nm, uint64_t d_ino, unsigned char) {
+            if (stopped()) return;
             l.names.emplace(nm);
             FsStat st;
-            if (stat_at(fd, nm, st) && st.exists) add_or_update(d, fd, nm, st, d_ino);
+            if (!stat_at(fd, nm, st) || !st.exists) return;
+            const auto it = children.find(nm);
+            add_or_update(d, nm, st, d_ino, it == children.end() ? kNone : it->second);
         });
         close(fd);
-        if (ok) listings.push_back(std::move(l));
+        if (ok && !stopped()) listings.push_back(std::move(l));
     }
-    // Фаза 2: удаления.
+    // Фаза 2: удаления — за один проход по детям каждого каталога.
     for (const Listing& l : listings) {
+        if (stopped()) return;
         if (!ix_.alive(l.dir)) continue;
-        std::vector<uint32_t> gone;
-        for (uint32_t c = ix_.entries[l.dir].first_child; c != kNone; c = ix_.entries[c].next_sibling)
-            if (!l.names.count(std::string(ix_.name(c)))) gone.push_back(c);
-        for (uint32_t c : gone) {
-            ix_.remove_subtree(c);
-            ++stats.removed;
-        }
+        stats.removed += ix_.remove_children_if(l.dir, [&](uint32_t c) { return !l.names.count(std::string(ix_.name(c))); });
     }
 }
 
@@ -173,6 +186,7 @@ void Reconciler::apply_changes(int volfd, const ChangeSet& cs) {
 
     // Изменённые файлы в неизменённых каталогах (запись содержимого, атрибуты).
     for (const auto& in : cs.inodes) {
+        if (stopped()) return;
         if (in.dir) continue;
         std::vector<std::pair<uint32_t, std::string>> targets;
         auto [b, e] = cs.refs.equal_range(in.ino);

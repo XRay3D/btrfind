@@ -6,6 +6,7 @@
 #include "volume.h"
 
 #include <QObject>
+#include <QTimer>
 
 #include <functional>
 #include <memory>
@@ -38,6 +39,12 @@ signals:
     void overflow(QByteArray uuid);
 
 private:
+    struct Item {
+        Volume* vol;
+        uint64_t dir_ino;
+        std::vector<char> handle;  // struct file_handle + f_handle
+        std::string name;
+    };
     struct Group {
         FsUuid uuid{};
         int fan = -1;
@@ -45,8 +52,12 @@ private:
         QSocketNotifier* sn = nullptr;
     };
     void read_events(Group& g);
+    // Применить события; занятые тома (идёт догон/скан) — отложить. true — индекс изменился.
+    bool apply(std::vector<Item>& items);
 
     Resolver resolve_;
+    std::vector<Item> deferred_;  // события томов, чей индекс был занят
+    QTimer* deferTimer_ = nullptr;
     std::vector<std::unique_ptr<Group>> groups_;
 };
 

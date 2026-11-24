@@ -11,6 +11,7 @@
 #include <QSocketNotifier>
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -21,16 +22,18 @@ namespace {
 constexpr int kBtrfsFidMin = 0x4d, kBtrfsFidMax = 0x4f;  // FILEID_BTRFS_*: objectid, root_objectid, ...
 constexpr uint64_t kMask = FAN_CREATE | FAN_DELETE | FAN_RENAME | FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_ONDIR;
 
-struct Item {
-    Volume* vol;
-    uint64_t dir_ino;
-    std::vector<char> handle;  // struct file_handle + f_handle
-    std::string name;
-};
-
 }  // namespace
 
-Watcher::Watcher(Resolver r, QObject* parent) : QObject(parent), resolve_(std::move(r)) {}
+Watcher::Watcher(Resolver r, QObject* parent) : QObject(parent), resolve_(std::move(r)) {
+    deferTimer_ = new QTimer(this);
+    deferTimer_->setSingleShot(true);
+    deferTimer_->setInterval(500);
+    connect(deferTimer_, &QTimer::timeout, this, [this] {
+        std::vector<Item> items;
+        items.swap(deferred_);
+        if (apply(items)) emit changed();
+    });
+}
 
 Watcher::~Watcher() {
     for (auto& g : groups_) {
@@ -75,6 +78,77 @@ bool Watcher::watch_fs(const FsUuid& uuid, const std::string& device, std::strin
 
 void Watcher::drain() {
     for (auto& g : groups_) read_events(*g);
+}
+
+bool Watcher::apply(std::vector<Item>& items) {
+    // Подряд идущие события одного тома — под одной блокировкой.
+    bool any = false;
+    size_t i = 0;
+    while (i < items.size()) {
+        Volume* v = items[i].vol;
+        const VolState st = v->state.load();
+        size_t j = i;
+        while (j < items.size() && items[j].vol == v) ++j;
+        if (st == VolState::Pending || st == VolState::Loading || st == VolState::Removed) {
+            i = j;
+            continue;
+        }
+        std::unique_lock lk(v->mu, std::defer_lock);
+        if (!lk.try_lock_for(std::chrono::milliseconds(100))) {
+            // Индекс занят (догон/скан) — не блокировать главный поток; повторим позже.
+            for (; i < j; ++i) deferred_.push_back(std::move(items[i]));
+            if (deferred_.size() > 200000) {  // слишком много — дешевле догнать по generation
+                deferred_.clear();
+                emit overflow(QByteArray(reinterpret_cast<const char*>(v->uuid.data()), 16));
+            } else {
+                deferTimer_->start();
+            }
+            continue;
+        }
+        if (v->index.entries.empty()) {  // первый скан ещё идёт — изменения подхватит догон после него
+            i = j;
+            continue;
+        }
+        Reconciler rec(v->index, v->dev);
+        for (; i < j; ++i) {
+            Item& it = items[i];
+            if (i > 0 && items[i - 1].vol == v && items[i - 1].dir_ino == it.dir_ino && items[i - 1].name == it.name &&
+                items[i - 1].handle == it.handle)
+                continue;  // повтор (например, серия CLOSE_WRITE)
+            const int dirfd = open_by_handle_at(v->fd, reinterpret_cast<file_handle*>(it.handle.data()),
+                                                O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (dirfd < 0) continue;  // каталог уже удалён — его удаление придёт отдельным событием
+            const uint32_t dir = v->index.dir_for_ino(it.dir_ino);
+            if (dir != kNone) {
+                rec.reconcile_name(dir, dirfd, it.name);
+                ++stats.applied;
+                any = true;
+            } else {
+                // Каталог неизвестен индексу: найти ближайшего известного предка и сверить от него.
+                std::string pth = fd_path(dirfd), child;
+                uint32_t anc = kNone;
+                while (path_within(pth, v->path)) {
+                    anc = v->index.lookup(pth);
+                    if (anc != kNone || pth == v->path) break;
+                    const size_t slash = pth.rfind('/');
+                    child = pth.substr(slash + 1);
+                    pth = slash == 0 ? "/" : pth.substr(0, slash);
+                }
+                if (anc != kNone && !child.empty()) {
+                    const int afd = open(pth.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    if (afd >= 0) {
+                        rec.reconcile_name(anc, afd, child);
+                        close(afd);
+                        any = true;
+                    }
+                } else {
+                    ++stats.unknown;
+                }
+            }
+            close(dirfd);
+        }
+    }
+    return any;
 }
 
 void Watcher::read_events(Group& g) {
@@ -125,62 +199,12 @@ void Watcher::read_events(Group& g) {
         }
     }
 
-    // Применение: подряд идущие события одного тома — под одной блокировкой.
-    bool any = false;
-    size_t i = 0;
-    while (i < items.size()) {
-        Volume* v = items[i].vol;
-        const VolState st = v->state.load();
-        size_t j = i;
-        while (j < items.size() && items[j].vol == v) ++j;
-        if (st == VolState::Pending || st == VolState::Loading || st == VolState::Removed) {
-            i = j;
-            continue;
-        }
-        std::unique_lock lk(v->mu);
-        if (v->index.entries.empty()) {  // первый скан ещё идёт — изменения подхватит догон после него
-            i = j;
-            continue;
-        }
-        Reconciler rec(v->index, v->dev);
-        for (; i < j; ++i) {
-            Item& it = items[i];
-            if (i > 0 && items[i - 1].vol == v && items[i - 1].dir_ino == it.dir_ino && items[i - 1].name == it.name &&
-                items[i - 1].handle == it.handle)
-                continue;  // повтор (например, серия CLOSE_WRITE)
-            const int dirfd = open_by_handle_at(v->fd, reinterpret_cast<file_handle*>(it.handle.data()),
-                                                O_PATH | O_DIRECTORY | O_CLOEXEC);
-            if (dirfd < 0) continue;  // каталог уже удалён — его удаление придёт отдельным событием
-            const uint32_t dir = v->index.dir_for_ino(it.dir_ino);
-            if (dir != kNone) {
-                rec.reconcile_name(dir, dirfd, it.name);
-                ++stats.applied;
-                any = true;
-            } else {
-                // Каталог неизвестен индексу: найти ближайшего известного предка и сверить от него.
-                std::string pth = fd_path(dirfd), child;
-                uint32_t anc = kNone;
-                while (path_within(pth, v->path)) {
-                    anc = v->index.lookup(pth);
-                    if (anc != kNone || pth == v->path) break;
-                    const size_t slash = pth.rfind('/');
-                    child = pth.substr(slash + 1);
-                    pth = slash == 0 ? "/" : pth.substr(0, slash);
-                }
-                if (anc != kNone && !child.empty()) {
-                    const int afd = open(pth.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-                    if (afd >= 0) {
-                        rec.reconcile_name(anc, afd, child);
-                        close(afd);
-                        any = true;
-                    }
-                } else {
-                    ++stats.unknown;
-                }
-            }
-            close(dirfd);
-        }
+    // Сначала — отложенные ранее (они старше).
+    if (!deferred_.empty()) {
+        items.insert(items.begin(), std::make_move_iterator(deferred_.begin()), std::make_move_iterator(deferred_.end()));
+        deferred_.clear();
     }
+    const bool any = apply(items);
     if (overflowed) {
         ++stats.overflows;
         emit overflow(QByteArray(reinterpret_cast<const char*>(g.uuid.data()), 16));

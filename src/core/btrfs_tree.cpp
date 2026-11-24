@@ -94,6 +94,8 @@ bool get_subvol_info(int fd, SubvolInfo& out, std::string& err) {
     out.parent_id = a.parent_id;
     out.generation = a.generation;
     out.name = a.name;
+    out.snapshot = false;
+    for (uint8_t b : a.parent_uuid) out.snapshot |= b != 0;
     return true;
 }
 

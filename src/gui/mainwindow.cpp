@@ -613,6 +613,8 @@ void MainWindow::onResult(qint64 id, qint64 total, double ms, const QString& err
     totalBytes_ = m.value(u"bytes"_s).toInteger(-1);  // -1 — старый демон без итогов
     totalFiles_ = m.value(u"files"_s).toInteger();
     totalDirs_ = m.value(u"dirs"_s).toInteger();
+    busy_.clear();
+    for (const QCborValue& b : m.value(u"busy"_s).toArray()) busy_ << b.toString();
     requestSelectionSum();
 }
 
@@ -653,13 +655,17 @@ void MainWindow::updateCountLabel() {
                  .arg(QLocale().toString(totalFiles_), QLocale().toString(totalDirs_), size_text(totalBytes_));
     }
     t += tr(" · %1 мс").arg(ms_, 0, 'f', 1);
+    QString html = t.toHtmlEscaped();
     if (selCount_ > 0) {
         QString s = tr("Выделено: %1").arg(QLocale().toString(selCount_));
         if (selBytes_ >= 0) s += tr(" · %1").arg(size_text(selBytes_));
         if (selBytes_ >= 0 && selDirs_ > 0) s += tr(" (папок %1 — размер без содержимого)").arg(selDirs_);
-        t = u"<b>%1</b> — %2"_s.arg(s.toHtmlEscaped(), t.toHtmlEscaped());
+        html = u"<b>%1</b> — %2"_s.arg(s.toHtmlEscaped(), html);
     }
-    count_->setText(t);
+    if (!busy_.isEmpty())  // пока догон/скан держит индекс тома, поиск идёт без него
+        html += tr(" · <span style='color:#c80'>индекс обновляется: %1 — результат неполный</span>")
+                    .arg(busy_.join(u", "_s).toHtmlEscaped());
+    count_->setText(html);
 }
 
 void MainWindow::onStatus(const QCborMap& m) {

@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 namespace bx {
@@ -43,22 +44,37 @@ bool stat_at(int dirfd, const char* name, FsStat& out) {
 }
 
 bool list_dir(int dirfd, const DirEntryCb& cb) {
-    thread_local std::vector<uint64_t> mem(64 * 1024 / 8);
+    // Сначала читаем каталог целиком в собственные буферы вызова, потом зовём обработчик.
+    // Обработчик может сам вызывать list_dir (индексация новой вложенной папки при сверке) —
+    // общий буфер на поток в этом случае перезаписывался, и разбор уходил в бесконечный цикл.
+    struct Item {
+        uint64_t ino;
+        uint32_t name_off;
+        unsigned char type;
+    };
+    std::vector<uint64_t> mem(32 * 1024 / 8);
     char* buf = reinterpret_cast<char*>(mem.data());
     const size_t sz = mem.size() * 8;
+    std::vector<Item> items;
+    std::string names;
     if (lseek(dirfd, 0, SEEK_SET) < 0) return false;
     for (;;) {
         const long n = syscall(SYS_getdents64, dirfd, buf, sz);
         if (n < 0) return false;
-        if (n == 0) return true;
+        if (n == 0) break;
         for (long pos = 0; pos < n;) {
             auto* d = reinterpret_cast<LinuxDirent64*>(buf + pos);
+            if (d->d_reclen == 0) return false;  // повреждённые данные — не зацикливаться
             pos += d->d_reclen;
             const char* nm = d->d_name;
             if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) continue;
-            cb(nm, d->d_ino, d->d_type);
+            items.push_back({d->d_ino, uint32_t(names.size()), d->d_type});
+            names.append(nm);
+            names.push_back('\0');
         }
     }
+    for (const Item& it : items) cb(names.data() + it.name_off, it.ino, it.type);
+    return true;
 }
 
 std::string fd_path(int fd) {

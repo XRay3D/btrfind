@@ -326,6 +326,46 @@ private slots:
         QCOMPARE(int(run_search(parse_query("dc:<2000-01-01", {}), vols, nullptr, nullptr, nullptr).size()), 0);
     }
 
+    void rescan_with_new_subtree() {
+        // Догон: пока демон не работал, в каталоге появилась новая папка с содержимым.
+        // Сверка каталога индексирует её изнутри обхода — раньше это зацикливало list_dir.
+        QTemporaryDir tmp;
+        const std::string R = tmp.path().toStdString();
+        for (int i = 0; i < 3; ++i) touch(R + "/old_" + std::to_string(i) + ".txt");
+        Index ix;
+        WalkStats ws;
+        std::string err;
+        QVERIFY(walk_scan(R, {}, ix, ws, err));
+        for (int d = 0; d < 5; ++d) {
+            const std::string nd = R + "/new_dir_" + std::to_string(d);
+            mkdir(nd.c_str(), 0755);
+            mkdir((nd + "/inner").c_str(), 0755);
+            for (int i = 0; i < 200; ++i) touch(nd + "/inner/f_with_a_long_name_" + std::to_string(i) + ".dat");
+            // после новой папки в выдаче каталога идут ещё записи — их разбор шёл по перезаписанному буферу
+            for (int i = 0; i < 100; ++i) touch(R + "/added_" + std::to_string(d) + "_" + std::to_string(i) + ".txt");
+        }
+        Reconciler rec(ix, dev_of(R));
+        rec.rescan_dirs({0});
+        Index fresh;
+        QVERIFY(walk_scan(R, {}, fresh, ws, err));
+        QCOMPARE(paths_of(ix), paths_of(fresh));
+
+        // Пока демона не было, каталог переименовали, а под старым именем создали новый:
+        // запись «x» из индекса должна стать «y» со своим содержимым, новый «x» — отдельной записью.
+        mkdir((R + "/x").c_str(), 0755);
+        touch(R + "/x/keep.txt");
+        Index ix2;
+        QVERIFY(walk_scan(R, {}, ix2, ws, err));
+        QVERIFY(rename((R + "/x").c_str(), (R + "/y").c_str()) == 0);
+        mkdir((R + "/x").c_str(), 0755);
+        Reconciler rec2(ix2, dev_of(R));
+        rec2.rescan_dirs({0});
+        Index fresh2;
+        QVERIFY(walk_scan(R, {}, fresh2, ws, err));
+        QCOMPARE(paths_of(ix2), paths_of(fresh2));
+        QVERIFY(ix2.lookup(R + "/y/keep.txt") != kNone);
+    }
+
     void walk_and_reconcile() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());

@@ -134,9 +134,13 @@ bool Volume::catch_up(std::string& log) {
     Reconciler::Stats rs;
     {
         std::unique_lock lk(mu);
-        Reconciler rec(index, dev);
+        Reconciler rec(index, dev, stop);
         rec.apply_changes(fd, cs);
         rs = rec.stats;
+        if (rec.stopped()) {  // демон останавливается — generation не продвигаем, догон повторится при запуске
+            log = "догон прерван остановкой демона";
+            return false;
+        }
     }
     generation = g0;
     log = fmt("догон с generation %llu: изменённых inode %zu, +%llu −%llu ↻%llu перенесено %llu, %.3f с",

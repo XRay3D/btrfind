@@ -115,19 +115,28 @@ void Session::start_search(const QCborMap& m) {
         std::vector<uint64_t> epochs;
         {
             std::shared_lock vl(d->volumes_mu);
-            std::vector<std::shared_lock<std::shared_mutex>> locks;
+            std::vector<std::shared_lock<std::shared_timed_mutex>> locks;
             std::vector<SearchVolume> svs;
+            QCborArray busy;  // тома, индекс которых сейчас недоступен (загрузка, скан, догон)
             epochs.assign(d->volumes.size(), 0);
             for (auto& v : d->volumes) {
                 const VolState st = v->state.load();
-                if (st == VolState::Pending || st == VolState::Loading || st == VolState::Removed ||
-                    st == VolState::Error)
+                if (st == VolState::Removed || st == VolState::Error) continue;
+                if (st == VolState::Pending || st == VolState::Loading) {
+                    busy.append(QString::fromStdString(v->path));
                     continue;
-                locks.emplace_back(v->mu);
-                if (v->index.entries.empty()) continue;
+                }
+                // Не ждать долго: пока догон держит индекс, ищем по остальным томам.
+                std::shared_lock<std::shared_timed_mutex> lk(v->mu, std::chrono::milliseconds(300));
+                if (!lk.owns_lock() || v->index.entries.empty()) {
+                    busy.append(QString::fromStdString(v->path));
+                    continue;
+                }
+                locks.push_back(std::move(lk));
                 svs.push_back({&v->index, v->id});
                 epochs[v->id] = v->index.epoch;
             }
+            reply.insert(u"busy"_s, busy);
             Query q = parse_query(text, qo);
             if (q.ok() && !filter.empty()) {
                 QueryOptions fo;
@@ -175,11 +184,13 @@ void Session::send_sum(const QCborMap& m) {
                    {u"tag"_s, m.value(u"tag"_s)}};
     if (id == result_id_) {
         std::shared_lock vl(d_.volumes_mu);
-        std::vector<std::shared_lock<std::shared_mutex>> locks;
+        std::vector<std::shared_lock<std::shared_timed_mutex>> locks;
         std::vector<const Index*> by_vol(d_.volumes.size(), nullptr);
         for (auto& v : d_.volumes) {
-            locks.emplace_back(v->mu);
+            std::shared_lock<std::shared_timed_mutex> lk(v->mu, std::chrono::milliseconds(100));
+            if (!lk.owns_lock()) continue;  // том занят — без него (главный поток не блокируется)
             if (v->id < epochs_.size() && v->index.epoch == epochs_[v->id]) by_vol[v->id] = &v->index;
+            locks.push_back(std::move(lk));
         }
         Totals t;
         for (const QCborValue& r : m.value(u"ranges"_s).toArray()) {
@@ -208,16 +219,17 @@ void Session::send_rows(const QCborMap& m) {
         std::shared_lock vl(d_.volumes_mu);
         const qint64 to = std::min<qint64>(from + count, qint64(results_.size()));
         Volume* locked = nullptr;
-        std::shared_lock<std::shared_mutex> lk;
+        std::shared_lock<std::shared_timed_mutex> lk;
         for (qint64 k = from; k < to; ++k) {
             const Ref r = results_[size_t(k)];
             const uint32_t vid = ref_vol(r), idx = ref_idx(r);
             Volume* v = vid < d_.volumes.size() ? d_.volumes[vid].get() : nullptr;
             if (v != locked) {
-                lk = v ? std::shared_lock<std::shared_mutex>(v->mu) : std::shared_lock<std::shared_mutex>();
+                lk = v ? std::shared_lock<std::shared_timed_mutex>(v->mu, std::chrono::milliseconds(100))
+                       : std::shared_lock<std::shared_timed_mutex>();
                 locked = v;
             }
-            const Index* ix = v ? &v->index : nullptr;
+            const Index* ix = v && lk.owns_lock() ? &v->index : nullptr;  // том занят — строка-заглушка
             if (!ix || ix->epoch != epochs_[vid] || idx >= ix->entries.size()) {
                 rows.append(QCborArray{QString(), QString(), 0, 0, false, 0, 0, 0, 0});  // запись устарела
                 continue;
