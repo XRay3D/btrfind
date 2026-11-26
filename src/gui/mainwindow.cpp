@@ -33,6 +33,7 @@
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStatusBar>
+#include <QSystemTrayIcon>
 #include <QTableView>
 #include <QToolButton>
 #include <QUrl>
@@ -329,7 +330,17 @@ void MainWindow::buildMenus() {
     add(file, tr("Открыть"), u"document-open"_s, {}, [this] { openSelected(); });
     add(file, tr("Показать в папке"), u"folder-open"_s, {}, [this] { openFolders(); });
     file->addSeparator();
-    add(file, tr("Выход"), u"application-exit"_s, QKeySequence::Quit, [this] { close(); });
+    add(file, tr("Новое окно"), u"window-new"_s, QKeySequence::New, [this] { emit newWindowRequested(); });
+    add(file, tr("Закрыть окно"), u"window-close"_s, QKeySequence::Close, [this] { close(); });
+    aTray_ = add(file, tr("Сворачивать в трей при закрытии"), u"configure"_s, {},
+                 [this] { emit trayOptionChanged(aTray_->isChecked()); });
+    aTray_->setCheckable(true);
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        aTray_->setEnabled(false);
+        aTray_->setToolTip(tr("Системный трей недоступен в этом окружении"));
+    }
+    file->addSeparator();
+    add(file, tr("Выход"), u"application-exit"_s, QKeySequence::Quit, [this] { emit quitRequested(); });
 
     QMenu* edit = menuBar()->addMenu(tr("&Правка"));
     add(edit, tr("Копировать"), u"edit-copy"_s, QKeySequence::Copy, [this] { copyFiles(); }, stack_);
@@ -393,6 +404,28 @@ void MainWindow::buildMenus() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* e) {
+    saveSettings();
+    if (hideOnClose && hideOnClose()) {  // в трей: окно прячется, программа продолжает работать
+        e->ignore();
+        hide();
+        return;
+    }
+    e->accept();
+}
+
+void MainWindow::changeEvent(QEvent* e) {
+    if (e->type() == QEvent::ActivationChange && isActiveWindow()) emit activated();
+    QMainWindow::changeEvent(e);
+}
+
+void MainWindow::setTrayOption(bool on) {
+    if (aTray_) {
+        const QSignalBlocker b(aTray_);
+        aTray_->setChecked(on);
+    }
+}
+
+void MainWindow::saveSettings() {
     QSettings s;
     s.setValue(u"geometry"_s, saveGeometry());
     s.setValue(kHeaderKey, view_->horizontalHeader()->saveState());
@@ -402,7 +435,6 @@ void MainWindow::closeEvent(QCloseEvent* e) {
     s.setValue(u"filter"_s, filter_->currentIndex());
     s.setValue(u"view/mode"_s, viewMode_);
     commitHistory();
-    e->accept();
 }
 
 QAbstractItemView* MainWindow::currentView() const {

@@ -1,4 +1,5 @@
 // btrfind — графический интерфейс поиска (и консольный режим --cli/--status).
+#include "app.h"
 #include "cli.h"
 #include "client.h"
 #include "mainwindow.h"
@@ -72,7 +73,8 @@ int main(int argc, char** argv) {
     if (!p.isSet(newwin) && forward_to_running(folder, query, has_query)) return 0;
 
     bx::Client client(p.value(socket));
-    bx::MainWindow w(&client);
+    bx::AppController controller(&client);
+    bx::MainWindow* w = controller.newWindow();
 
     // Окно с --new-window — отдельное: не забирает общий сокет у основного окна.
     QLocalServer instance;
@@ -80,16 +82,14 @@ int main(int argc, char** argv) {
         QLocalServer::removeServer(instance_name());  // выше проверено: живого окна нет, сокет устарел
         instance.listen(instance_name());
     }
-    QObject::connect(&instance, &QLocalServer::newConnection, &w, [&] {
+    QObject::connect(&instance, &QLocalServer::newConnection, &controller, [&] {
         while (QLocalSocket* s = instance.nextPendingConnection()) {
-            QObject::connect(s, &QLocalSocket::readyRead, &w, [s, &w] {
+            QObject::connect(s, &QLocalSocket::readyRead, &controller, [s, &controller] {
                 QDataStream ds(s->readAll());
                 QString f, q;
                 bool hq = false;
                 ds >> f >> q >> hq;
-                w.setFolder(f);
-                if (hq) w.setQuery(q);
-                w.bringToFront();
+                controller.handleRequest(f, q, hq);  // в последнее активное окно (в том числе из трея)
             });
             QObject::connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
         }
@@ -99,18 +99,17 @@ int main(int argc, char** argv) {
     if (const QString cols = qEnvironmentVariable("BTRFIND_COLUMNS"); !cols.isEmpty()) {
         QList<int> list;
         for (const QString& c : cols.split(u',')) list << c.toInt();
-        w.setVisibleColumns(list);
+        w->setVisibleColumns(list);
     }
-    if (!folder.isEmpty()) w.setFolder(folder);
-    if (has_query) w.setQuery(query);
-    w.show();
+    if (!folder.isEmpty()) w->setFolder(folder);
+    if (has_query) w->setQuery(query);
     client.connectToDaemon();
     // Отладка/проверка: снимок окна и выход (BTRFIND_SCREENSHOT=/путь/к/файлу.png).
     if (const QString size = qEnvironmentVariable("BTRFIND_SCREENSHOT_SIZE"); !size.isEmpty())  // например 1100x680
-        w.resize(size.section(u'x', 0, 0).toInt(), size.section(u'x', 1, 1).toInt());
+        w->resize(size.section(u'x', 0, 0).toInt(), size.section(u'x', 1, 1).toInt());
     if (const QString shot = qEnvironmentVariable("BTRFIND_SCREENSHOT"); !shot.isEmpty())
-        QTimer::singleShot(qEnvironmentVariableIntValue("BTRFIND_SCREENSHOT_DELAY") > 0 ? qEnvironmentVariableIntValue("BTRFIND_SCREENSHOT_DELAY") : 3000, &w, [&w, shot] {
-            w.grab().save(shot);
+        QTimer::singleShot(qEnvironmentVariableIntValue("BTRFIND_SCREENSHOT_DELAY") > 0 ? qEnvironmentVariableIntValue("BTRFIND_SCREENSHOT_DELAY") : 3000, w, [w, shot] {
+            w->grab().save(shot);
             QApplication::quit();
         });
     return app.exec();

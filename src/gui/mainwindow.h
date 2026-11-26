@@ -11,6 +11,8 @@
 #include <QSet>
 #include <QTimer>
 
+#include <functional>
+
 class QAbstractItemView;
 class QAction;
 class QActionGroup;
@@ -40,9 +42,20 @@ public:
     void setQuery(const QString& q);
     void bringToFront();
     void setVisibleColumns(const QList<int>& columns);  // остальные скрыть
+    void saveSettings();
+    void setTrayOption(bool on);  // отметить флажок «Сворачивать в трей» (меняется во всех окнах сразу)
+    // Решает, спрятать ли окно в трей вместо закрытия (задаёт контроллер приложения).
+    std::function<bool()> hideOnClose;
+
+signals:
+    void newWindowRequested();
+    void quitRequested();
+    void trayOptionChanged(bool on);
+    void activated();  // окно стало активным — сюда направлять запросы из других запусков
 
 protected:
     void closeEvent(QCloseEvent* e) override;
+    void changeEvent(QEvent* e) override;
     bool eventFilter(QObject* o, QEvent* e) override;
 
 private:
@@ -85,7 +98,7 @@ private:
     QLineEdit* edit_;
     QComboBox* filter_;
     QToolButton* folderChip_;
-    QAction *aCase_, *aRegex_, *aPath_, *aNoHistory_;
+    QAction *aCase_, *aRegex_, *aPath_, *aNoHistory_, *aTray_ = nullptr;
     QStackedWidget* stack_;
     QTableView* view_;
     QListView* grid_;

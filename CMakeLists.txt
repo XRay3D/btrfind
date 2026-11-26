@@ -91,6 +91,7 @@ endif()
 if(BTRFIND_BUILD_GUI)
     add_executable(btrfind
         src/gui/main.cpp
+        src/gui/app.cpp
         src/gui/client.cpp
         src/gui/cli.cpp
         src/gui/resultmodel.cpp
@@ -115,7 +116,7 @@ if(BTRFIND_BUILD_GUI)
     install(FILES packaging/btrfind-servicemenu.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/kio/servicemenus)
 endif()
 
-install(FILES README.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 # ---- тесты
 if(BTRFIND_BUILD_TESTS)
