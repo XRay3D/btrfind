@@ -75,6 +75,21 @@ void for_each_ref(const btrfs_ioctl_search_header& h, const char* d, F&& cb) {
     }
 }
 
+// Значение system.posix_acl_access из элемента XATTR_ITEM (в одном элементе может быть несколько атрибутов).
+template <class F>
+void for_each_acl(const btrfs_ioctl_search_header& h, const char* d, F&& cb) {
+    constexpr std::string_view kAclName = "system.posix_acl_access";
+    size_t p = 0;
+    while (p + sizeof(btrfs_dir_item) <= h.len) {
+        const auto di = load<btrfs_dir_item>(d + p);
+        p += sizeof(btrfs_dir_item);
+        const size_t nlen = di.name_len, vlen = di.data_len;
+        if (p + nlen + vlen > h.len) break;
+        if (std::string_view(d + p, nlen) == kAclName && vlen) cb(std::string_view(d + p + nlen, vlen));
+        p += nlen + vlen;
+    }
+}
+
 }  // namespace
 
 std::string uuid_str(const FsUuid& u) {
@@ -107,6 +122,12 @@ bool fs_uuid(int fd, FsUuid& out, std::string& err) {
     }
     std::memcpy(out.data(), a.fsid, 16);
     return true;
+}
+
+uint64_t commit_transaction(int fd) {
+    __u64 transid = 0;
+    if (ioctl(fd, BTRFS_IOC_START_SYNC, &transid) < 0 || ioctl(fd, BTRFS_IOC_WAIT_SYNC, &transid) < 0) return 0;
+    return transid;
 }
 
 bool tree_search(int fd, uint64_t tree_id, uint64_t min_transid, const ItemCallback& cb,
@@ -194,6 +215,11 @@ bool scan_range(int fd, uint64_t a, uint64_t b, size_t buf_size, IndexBuilder& o
                     at.ino = h.objectid;
                     out.add(parent, name, at);
                 });
+                break;
+            case BTRFS_XATTR_ITEM_KEY:
+                ++st.other_items;
+                if (cur.ino == h.objectid && cur.dir)
+                    for_each_acl(h, d, [&](std::string_view acl) { out.add_acl(h.objectid, acl); });
                 break;
             case BTRFS_DIR_INDEX_KEY: {
                 ++st.dir_index;

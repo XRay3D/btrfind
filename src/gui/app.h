@@ -1,5 +1,5 @@
 #pragma once
-// Контроллер приложения: окна поиска (несколько в одном процессе, общее подключение к демону),
+// Контроллер приложения: окна поиска (несколько в одном процессе, у каждого своё подключение к демону),
 // значок в системном трее и сворачивание в трей вместо закрытия.
 
 #include <QList>
@@ -12,13 +12,12 @@ class QSystemTrayIcon;
 
 namespace bx {
 
-class Client;
 class MainWindow;
 
 class AppController : public QObject {
     Q_OBJECT
 public:
-    explicit AppController(Client* client, QObject* parent = nullptr);
+    explicit AppController(QString socket_path, QObject* parent = nullptr);
     ~AppController() override;
 
     MainWindow* newWindow(MainWindow* from = nullptr);  // from — рядом с каким окном открыть
@@ -32,7 +31,7 @@ private:
     MainWindow* current() const;  // последнее активное живое окно
     void toggleFromTray();
 
-    Client* c_;
+    const QString socket_;
     QList<QPointer<MainWindow>> windows_;
     QPointer<MainWindow> last_;
     QSystemTrayIcon* tray_ = nullptr;

@@ -1,7 +1,7 @@
 // btrfind — графический интерфейс поиска (и консольный режим --cli/--status).
 #include "app.h"
 #include "cli.h"
-#include "client.h"
+#include "protocol.h"
 #include "mainwindow.h"
 
 #include <unistd.h>
@@ -72,8 +72,7 @@ int main(int argc, char** argv) {
 
     if (!p.isSet(newwin) && forward_to_running(folder, query, has_query)) return 0;
 
-    bx::Client client(p.value(socket));
-    bx::AppController controller(&client);
+    bx::AppController controller(p.value(socket));
     bx::MainWindow* w = controller.newWindow();
 
     // Окно с --new-window — отдельное: не забирает общий сокет у основного окна.
@@ -103,7 +102,6 @@ int main(int argc, char** argv) {
     }
     if (!folder.isEmpty()) w->setFolder(folder);
     if (has_query) w->setQuery(query);
-    client.connectToDaemon();
     // Отладка/проверка: снимок окна и выход (BTRFIND_SCREENSHOT=/путь/к/файлу.png).
     if (const QString size = qEnvironmentVariable("BTRFIND_SCREENSHOT_SIZE"); !size.isEmpty())  // например 1100x680
         w->resize(size.section(u'x', 0, 0).toInt(), size.section(u'x', 1, 1).toInt());

@@ -1,6 +1,7 @@
 #include "resultmodel.h"
 
 #include "client.h"
+#include "display.h"
 #include "icons.h"
 
 #include <fcntl.h>
@@ -8,10 +9,8 @@
 #include <pwd.h>
 #include <sys/stat.h>
 
-#include <QDateTime>
 #include <QFont>
 #include <QFile>
-#include <QLocale>
 #include <QMimeData>
 #include <QUrl>
 
@@ -44,33 +43,16 @@ QString group_name(quint32 gid) {
     return n;
 }
 
-QString perm_string(quint32 m) {
-    QString s(10, u'-');
-    if (S_ISDIR(m)) s[0] = u'd';
-    else if (S_ISLNK(m)) s[0] = u'l';
-    else if (S_ISSOCK(m)) s[0] = u's';
-    else if (S_ISFIFO(m)) s[0] = u'p';
-    else if (S_ISCHR(m)) s[0] = u'c';
-    else if (S_ISBLK(m)) s[0] = u'b';
-    const char16_t* rwx = u"rwxrwxrwx";
-    for (int i = 0; i < 9; ++i)
-        if (m & (0400 >> i)) s[i + 1] = QChar(rwx[i]);
-    if (m & S_ISUID) s[3] = (m & S_IXUSR) ? u's' : u'S';
-    if (m & S_ISGID) s[6] = (m & S_IXGRP) ? u's' : u'S';
-    if (m & S_ISVTX) s[9] = (m & S_IXOTH) ? u't' : u'T';
-    return s;
-}
-
-QString date_text(qint64 t) {
-    return t > 0 ? QDateTime::fromSecsSinceEpoch(t).toString(u"yyyy-MM-dd HH:mm"_s) : QString();
-}
-
-QString size_text(qint64 n) { return QLocale().formattedDataSize(n, 1, QLocale::DataSizeTraditionalFormat); }
-
 }  // namespace
 
 ResultModel::ResultModel(Client* client, QObject* parent) : QAbstractTableModel(parent), client_(client) {
     connect(client_, &Client::rows, this, &ResultModel::onRows);
+    // Имя не меняется, поэтому плитка эскизов не перерисовывается.
+    auto refresh = [this](int first, int last) {
+        if (total_ > 0) emit dataChanged(index(0, first), index(int(total_) - 1, last), {Qt::DisplayRole});
+    };
+    connect(DisplaySettings::instance(), &DisplaySettings::changed, this, [refresh] { refresh(Size, DiskSize); });
+    connect(DirSizer::instance(), &DirSizer::updated, this, [refresh] { refresh(Size, Size); });
 }
 
 void ResultModel::setResult(qint64 id, qint64 total) {
@@ -142,6 +124,7 @@ void ResultModel::onRows(qint64 id, qint64 from, const QCborArray& rows) {
     stale_.remove(page);
     QVector<Row> v;
     v.reserve(rows.size());
+    bool outdated = false;
     for (const QCborValue& rv : rows) {
         const QCborArray a = rv.toArray();
         Row x;
@@ -154,9 +137,11 @@ void ResultModel::onRows(qint64 id, qint64 from, const QCborArray& rows) {
         x.mode = quint32(a.at(6).toInteger());
         x.uid = quint32(a.at(7).toInteger());
         x.gid = quint32(a.at(8).toInteger());
+        outdated |= x.name.isEmpty();
         v.push_back(std::move(x));
     }
     pages_.insert(page, std::move(v));
+    lru_.removeOne(page);  // без повторов: иначе страница вытеснялась бы, пока она на экране
     lru_.append(page);
     while (lru_.size() > 200) pages_.remove(lru_.takeFirst());  // ~50 тыс. строк в памяти
     const int first = page * kPage;
@@ -165,6 +150,7 @@ void ResultModel::onRows(qint64 id, qint64 from, const QCborArray& rows) {
         emit dataChanged(index(first, 0), index(last, ColumnCount - 1));
         emit rowsLoaded(first, last);
     }
+    if (outdated) emit rowsOutdated();
 }
 
 void ResultModel::loadStat(const Row& x) const {
@@ -188,6 +174,7 @@ QString ResultModel::fullPath(int r) const {
 QVariant ResultModel::data(const QModelIndex& idx, int role) const {
     if (!idx.isValid()) return {};
     const Row* x = row(idx.row());
+    const DisplaySettings* ds = DisplaySettings::instance();
     if (!x) return role == Qt::DisplayRole && idx.column() == Name ? u"…"_s : QVariant();
     switch (role) {
         case Qt::DisplayRole:
@@ -195,9 +182,11 @@ QVariant ResultModel::data(const QModelIndex& idx, int role) const {
                 case Name: return x->name;
                 case Path: return x->dir;
                 case FullPath: return fullPath(idx.row());
-                case Size: return x->isdir ? QString() : size_text(x->size);
-                case Modified: return date_text(x->mtime);
-                case Created: return date_text(x->btime);
+                case Size:
+                    return x->isdir ? DirSizer::instance()->text(fullPath(idx.row()), x->mtime)
+                                    : x->name.isEmpty() ? QString() : DisplaySettings::size(x->size);
+                case Modified: return ds->date(x->mtime);
+                case Created: return ds->date(x->btime);
                 case Extension: {
                     const qsizetype dot = x->name.lastIndexOf(u'.');
                     return x->isdir || dot <= 0 ? QString() : x->name.mid(dot + 1);
@@ -205,13 +194,13 @@ QVariant ResultModel::data(const QModelIndex& idx, int role) const {
                 case Type: return x->name.isEmpty() ? QString() : type_for(x->name, x->isdir);
                 case Owner: return x->mode ? user_name(x->uid) : QString();
                 case Group: return x->mode ? group_name(x->gid) : QString();
-                case Permissions: return x->mode ? perm_string(x->mode) : QString();
+                case Permissions: return x->mode ? ds->permissions(x->mode) : QString();
                 case Accessed:
                     if (x->atime < 0) loadStat(*x);
-                    return date_text(x->atime);
+                    return ds->date(x->atime);
                 case DiskSize:
                     if (x->disk < 0) loadStat(*x);
-                    return x->isdir ? QString() : size_text(x->disk);
+                    return x->isdir ? QString() : DisplaySettings::size(x->disk);
             }
             break;
         case Qt::DecorationRole:
@@ -227,6 +216,7 @@ QVariant ResultModel::data(const QModelIndex& idx, int role) const {
             }
             break;
         case Qt::ToolTipRole:
+            return plain_tooltip(fullPath(idx.row()));
         case FullPathRole:
             return fullPath(idx.row());
         case IsDirRole:

@@ -11,7 +11,7 @@ Client::Client(QString socket_path, QObject* parent) : QObject(parent), path_(st
     reconnect_.setSingleShot(true);
     connect(&reconnect_, &QTimer::timeout, this, &Client::connectToDaemon);
     connect(&sock_, &QLocalSocket::connected, this, [this] {
-        reader_ = {};
+        reader_ = proto::FrameReader();
         emit connected();
     });
     connect(&sock_, &QLocalSocket::disconnected, this, [this] {
@@ -25,6 +25,11 @@ Client::Client(QString socket_path, QObject* parent) : QObject(parent), path_(st
         }
     });
     connect(&sock_, &QLocalSocket::readyRead, this, &Client::on_ready_read);
+}
+
+Client::~Client() {
+    sock_.disconnect(this);  // сигналы закрытия не должны застать уже разрушенные поля
+    sock_.abort();
 }
 
 void Client::connectToDaemon() {

@@ -11,11 +11,13 @@
 namespace bx {
 
 constexpr uint32_t kNone = UINT32_MAX;
+constexpr int kMaxDepth = 2048;  // глубже путь не помещается в PATH_MAX и ни одной программе не нужен
 
 enum EntryFlags : uint16_t {
     kDir = 1,
     kDeleted = 2,
     kMountpoint = 4,  // каталог, поверх которого смонтирована другая ФС/подтом; дети не индексируются
+    kAcl = 8,         // у каталога есть POSIX ACL (Index::dir_acl); биты группы в mode — маска ACL
 };
 
 struct Entry {
@@ -26,13 +28,14 @@ struct Entry {
     uint32_t parent;
     uint32_t first_child;
     uint32_t next_sibling;
+    uint32_t prev_sibling;  // отвязка от родителя за O(1) и в каталоге на миллион файлов
     uint32_t name_off;   // в names
     uint32_t lname_off;  // в lnames
     uint16_t name_len;
     uint16_t lname_len;
     uint16_t flags;
-    uint16_t reserved;
-    uint32_t mode, uid, gid;  // права и владелец (для фильтра доступа, столбцов и сортировки)
+    uint16_t mode;
+    uint32_t uid, gid;  // права и владелец (для фильтра доступа, столбцов и сортировки)
 };
 static_assert(sizeof(Entry) == 72);
 
@@ -57,6 +60,7 @@ public:
     std::vector<char> lnames;  // свёрнутые имена + '\0'
     std::vector<NameStart> lname_starts;  // по возрастанию off
     std::unordered_map<uint64_t, uint32_t> dir_by_ino;
+    std::unordered_map<uint64_t, std::string> dir_acl;  // inode каталога -> system.posix_acl_access
     uint64_t live = 0;             // живых записей
     uint64_t dead_bytes = 0;       // байты мёртвых имён в пулах
     uint64_t epoch = 0;            // меняется при сжатии (индексы записей становятся другими)
@@ -76,30 +80,31 @@ public:
     template <class Pred>
     size_t remove_children_if(uint32_t dir, Pred gone) {
         size_t n = 0;
-        uint32_t* link = &entries[dir].first_child;
-        while (*link != kNone) {
-            const uint32_t c = *link;
+        for (uint32_t c = entries[dir].first_child; c != kNone;) {
+            const uint32_t next = entries[c].next_sibling;
             if (gone(c)) {
-                *link = entries[c].next_sibling;
-                entries[c].parent = kNone;
-                entries[c].next_sibling = kNone;
+                unlink(c);
                 kill_subtree(c);
                 ++n;
-            } else {
-                link = &entries[c].next_sibling;
             }
+            c = next;
         }
         if (n) ++version;
         return n;
     }
     void move(uint32_t idx, uint32_t new_parent, std::string_view new_name);
     void set_attrs(uint32_t idx, const Attrs& a);
+    void set_ino(uint32_t dir, uint64_t ino);              // уточнить inode каталога
+    void set_acl(uint64_t dir_ino, std::string_view acl);  // пусто — ACL нет
     uint32_t find_child(uint32_t parent, std::string_view name) const;
+    // То же для потока, меняющего индекс: для большого каталога строит таблицу имён,
+    // иначе создание N файлов в одном каталоге стоило бы O(N²).
+    uint32_t find_child_indexed(uint32_t parent, std::string_view name);
     uint32_t dir_for_ino(uint64_t ino) const;
     // Запись по абсолютному пути (внутри root_path), kNone если нет.
     uint32_t lookup(std::string_view abs_path) const;
 
-    std::string path(uint32_t i) const;      // полный путь
+    std::string path(uint32_t i) const;      // полный путь ("" — вложенность больше kMaxDepth)
     std::string dir_path(uint32_t i) const;  // путь родительского каталога
     void append_lpath(uint32_t i, std::string& out) const;  // свёрнутый путь (для поиска по пути)
 
@@ -114,12 +119,17 @@ private:
     void link(uint32_t idx, uint32_t parent);
     void unlink(uint32_t idx);
     void kill_subtree(uint32_t idx);  // пометить удалёнными без отвязки от родителя
+    bool chain_of(uint32_t i, uint32_t* chain, int& n) const;  // предки до корня; false — слишком глубоко
+
+    using NameTable = std::unordered_multimap<size_t, uint32_t>;  // хеш имени -> запись
+    std::unordered_map<uint32_t, NameTable> big_;                 // только для больших каталогов
 };
 
 // Накопитель записей с родителями по номеру inode (результат скана), связывается в finish().
 class IndexBuilder {
 public:
     void add(uint64_t parent_ino, std::string_view name, const Attrs& a);
+    void add_acl(uint64_t dir_ino, std::string_view acl) { acls_.emplace_back(dir_ino, acl); }
     void append(IndexBuilder&& other);
     size_t size() const { return recs_.size(); }
     // Записи без найденного родителя отбрасываются; возвращает их число.
@@ -133,6 +143,7 @@ private:
         uint16_t name_len;
     };
     std::vector<Rec> recs_;
+    std::vector<std::pair<uint64_t, std::string>> acls_;
     std::vector<char> names_;
 };
 

@@ -20,7 +20,7 @@ bool FrameReader::next(QCborMap& out, bool& error) {
     error = false;
     if (buf_.size() < 4) return false;
     const quint32 len = qFromBigEndian<quint32>(buf_.constData());
-    if (len > kMaxFrame) {
+    if (len > max_) {
         error = true;
         return false;
     }

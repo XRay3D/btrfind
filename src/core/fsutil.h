@@ -20,11 +20,15 @@ struct FsStat {
     bool exists = false;
     Attrs a;
     DevId dev;
+    std::string acl;          // каталоги: system.posix_acl_access ("" — нет)
     bool mount_root = false;  // корень смонтированной ФС (точка монтирования)
 };
 
 // statx(dirfd, name) без следования по ссылкам. false — ошибка (errno), exists=false при ENOENT/ENOTDIR.
 bool stat_at(int dirfd, const char* name, FsStat& out);
+
+// Открыть каталог rel внутри dirfd, не проходя ни по одной символической ссылке и не выходя наружу.
+int open_beneath(int dirfd, const char* rel, int flags);
 
 // Вызывает cb(name, d_ino, d_type) для каждой записи каталога, кроме "." и "..".
 using DirEntryCb = std::function<void(const char* name, uint64_t ino, unsigned char type)>;

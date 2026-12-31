@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include "display.h"
 #include "renamedialog.h"
 #include "resultmodel.h"
 #include "thumbdelegate.h"
@@ -40,6 +41,9 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
+#include <algorithm>
+#include <utility>
+
 #ifdef BTRFIND_HAVE_KIO
 #include <KPropertiesDialog>
 #endif
@@ -76,8 +80,6 @@ QString human_count(qint64 n) {
     if (n >= 10000) return QLocale().toString(n / 1000) + QObject::tr(" тыс.");
     return QLocale().toString(n);
 }
-
-QString size_text(qint64 n) { return QLocale().formattedDataSize(n, 1, QLocale::DataSizeTraditionalFormat); }
 
 QAction* toggle_action(const QString& icon_text, const QString& text, QObject* parent) {
     auto* a = new QAction(text, parent);
@@ -150,7 +152,17 @@ MainWindow::MainWindow(Client* client, QWidget* parent) : QMainWindow(parent), c
     view_->setDragEnabled(true);
     view_->setDragDropMode(QAbstractItemView::DragOnly);
     view_->setContextMenuPolicy(Qt::CustomContextMenu);
-    view_->setTextElideMode(Qt::ElideMiddle);
+    auto applyElide = [this] { view_->setTextElideMode(DisplaySettings::instance()->elideMode()); };
+    applyElide();
+    connect(DisplaySettings::instance(), &DisplaySettings::changed, this, [this, applyElide] {
+        applyElide();
+        updateCountLabel();
+    });
+    // «5 минут назад», «Сегодня» устаревают сами по себе.
+    auto* minute = new QTimer(this);
+    minute->setInterval(60 * 1000);
+    connect(minute, &QTimer::timeout, view_->viewport(), qOverload<>(&QWidget::update));
+    minute->start();
     view_->verticalHeader()->hide();
     view_->verticalHeader()->setDefaultSectionSize(view_->fontMetrics().height() + 6);
     QHeaderView* hh = view_->horizontalHeader();
@@ -252,12 +264,15 @@ MainWindow::MainWindow(Client* client, QWidget* parent) : QMainWindow(parent), c
         selDirs_ = dirs;
         updateCountLabel();
     });
-    // Индекс изменился — тихо обновить результат, не чаще раза в секунду.
+    // Индекс изменился — тихо обновить результат.
     refreshTimer_.setSingleShot(true);
-    refreshTimer_.setInterval(1000);
-    connect(&refreshTimer_, &QTimer::timeout, this, [this] { runSearch(true); });
+    connect(&refreshTimer_, &QTimer::timeout, this, &MainWindow::refreshNow);
     connect(c_, &Client::changed, this, [this] {
-        if (!refreshTimer_.isActive()) refreshTimer_.start();
+        staleRetried_ = false;
+        scheduleRefresh();
+    });
+    connect(model_, &ResultModel::rowsOutdated, this, [this] {
+        if (!std::exchange(staleRetried_, true)) scheduleRefresh();
     });
     // Выделение следует за файлами при обновлениях результата; размер выделенного — от демона.
     sumTimer_.setSingleShot(true);
@@ -265,15 +280,7 @@ MainWindow::MainWindow(Client* client, QWidget* parent) : QMainWindow(parent), c
     connect(&sumTimer_, &QTimer::timeout, this, &MainWindow::requestSelectionSum);
     connect(view_->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] {
         sumTimer_.start();
-        if (restoring_) return;
-        if (view_->selectionModel()->selectedRows().size() > 5000) {  // Ctrl+A на огромном результате
-            selPaths_.clear();
-            trackSel_ = false;  // не пересчитывать выделение по путям — иначе снимется всё выделенное
-            return;
-        }
-        trackSel_ = true;
-        const QStringList ps = selectedPaths();
-        selPaths_ = QSet<QString>(ps.begin(), ps.end());
+        if (!restoring_) captureSelection();
     });
     connect(view_->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex& cur) {
         if (!restoring_) curPath_ = cur.isValid() ? model_->fullPath(cur.row()) : QString();
@@ -287,6 +294,7 @@ MainWindow::MainWindow(Client* client, QWidget* parent) : QMainWindow(parent), c
         daemon_->setText(tr("<span style='color:#d33'>Демон btrfindd недоступен</span> — "
                             "<code>sudo systemctl start btrfindd</code>"));
         count_->clear();
+        waiting_ = false;
     });
     statusTimer_.setInterval(3000);
     connect(&statusTimer_, &QTimer::timeout, c_, &Client::requestStatus);
@@ -415,7 +423,13 @@ void MainWindow::closeEvent(QCloseEvent* e) {
 
 void MainWindow::changeEvent(QEvent* e) {
     if (e->type() == QEvent::ActivationChange && isActiveWindow()) emit activated();
+    if (e->type() == QEvent::WindowStateChange && dirty_) scheduleRefresh();
     QMainWindow::changeEvent(e);
+}
+
+void MainWindow::showEvent(QShowEvent* e) {
+    QMainWindow::showEvent(e);
+    if (dirty_) scheduleRefresh();  // пока окно было спрятано, результат не обновлялся
 }
 
 void MainWindow::setTrayOption(bool on) {
@@ -620,11 +634,30 @@ void MainWindow::runSearch(bool refresh) {
     o.sort = sort_;
     o.desc = desc_;
     refresh_ = refresh;
+    waiting_ = true;
+    dirty_ = false;
+    if (!refresh) staleRetried_ = false;
+    refreshTimer_.stop();
     pendingId_ = c_->search(edit_->text(), o);
+}
+
+void MainWindow::scheduleRefresh() {
+    dirty_ = true;
+    if (!isVisible() || isMinimized() || waiting_ || !trackSel_ || refreshTimer_.isActive()) return;
+    // Фоновые обновления занимают не больше ~2% времени поиска демона, но не реже раза в 30 с.
+    const qint64 interval = std::clamp<qint64>(qint64(ms_ * 50), 1000, 30000);
+    const qint64 passed = sinceResult_.isValid() ? sinceResult_.elapsed() : interval;
+    refreshTimer_.start(int(std::max<qint64>(300, interval - passed)));
+}
+
+void MainWindow::refreshNow() {
+    if (dirty_ && isVisible() && !isMinimized() && !waiting_ && trackSel_) runSearch(true);
 }
 
 void MainWindow::onResult(qint64 id, qint64 total, double ms, const QString& error, const QCborMap& m) {
     if (id != pendingId_) return;  // устаревший ответ
+    waiting_ = false;
+    sinceResult_.start();
     error_ = error;
     if (!error.isEmpty()) {
         updateCountLabel();
@@ -635,6 +668,7 @@ void MainWindow::onResult(qint64 id, qint64 total, double ms, const QString& err
     } else {
         selPaths_.clear();
         curPath_.clear();
+        trackSel_ = true;
         thumbs_->cancelPending();
         model_->setResult(id, total);
         view_->scrollToTop();
@@ -647,7 +681,10 @@ void MainWindow::onResult(qint64 id, qint64 total, double ms, const QString& err
     totalDirs_ = m.value(u"dirs"_s).toInteger();
     busy_.clear();
     for (const QCborValue& b : m.value(u"busy"_s).toArray()) busy_ << b.toString();
+    timeout_ = m.value(u"timeout"_s).toBool();
+    skipped_ = m.value(u"skipped"_s).toInteger();
     requestSelectionSum();
+    if (dirty_) scheduleRefresh();  // индекс изменился, пока шёл поиск
 }
 
 void MainWindow::requestSelectionSum() {
@@ -670,7 +707,7 @@ void MainWindow::requestSelectionSum() {
         selBytes_ = totalBytes_;
         selFiles_ = totalFiles_;
         selDirs_ = totalDirs_;
-    } else if (count > 0) {
+    } else if (count > 0 && merged.size() <= 20000) {  // иначе запрос не уместится в лимит демона
         c_->requestSum(model_->resultId(), merged, ++sumTag_);
     }
     updateCountLabel();
@@ -684,19 +721,26 @@ void MainWindow::updateCountLabel() {
     QString t = tr("%1 объектов").arg(QLocale().toString(total_));
     if (totalBytes_ >= 0) {
         t += tr(" (файлов %1, папок %2) · %3")
-                 .arg(QLocale().toString(totalFiles_), QLocale().toString(totalDirs_), size_text(totalBytes_));
+                 .arg(QLocale().toString(totalFiles_), QLocale().toString(totalDirs_), DisplaySettings::size(totalBytes_));
     }
     t += tr(" · %1 мс").arg(ms_, 0, 'f', 1);
     QString html = t.toHtmlEscaped();
     if (selCount_ > 0) {
         QString s = tr("Выделено: %1").arg(QLocale().toString(selCount_));
-        if (selBytes_ >= 0) s += tr(" · %1").arg(size_text(selBytes_));
+        if (selBytes_ >= 0) s += tr(" · %1").arg(DisplaySettings::size(selBytes_));
         if (selBytes_ >= 0 && selDirs_ > 0) s += tr(" (папок %1 — размер без содержимого)").arg(selDirs_);
         html = u"<b>%1</b> — %2"_s.arg(s.toHtmlEscaped(), html);
     }
     if (!busy_.isEmpty())  // пока догон/скан держит индекс тома, поиск идёт без него
         html += tr(" · <span style='color:#c80'>индекс обновляется: %1 — результат неполный</span>")
-                    .arg(busy_.join(u", "_s).toHtmlEscaped());
+                    .arg(rich_text(busy_.join(u", "_s)));
+    if (timeout_)
+        html += tr(" · <span style='color:#c80'>поиск прерван по времени — результат неполный, уточните запрос</span>");
+    else if (skipped_ > 0)
+        html += tr(" · <span style='color:#c80'>выражение слишком сложное для %1 имён — они пропущены</span>")
+                    .arg(QLocale().toString(skipped_));
+    if (!trackSel_ && dirty_)
+        html += tr(" · <span style='color:#c80'>список изменился; обновится, когда вы снимете выделение</span>");
     count_->setText(html);
 }
 
@@ -707,7 +751,7 @@ void MainWindow::onStatus(const QCborMap& m) {
         const QCborMap vm = v.toMap();
         const QString state = vm.value(u"state"_s).toString();
         if (state == u"removed"_s) continue;
-        QString s = vm.value(u"path"_s).toString() + u' ';
+        QString s = rich_text(vm.value(u"path"_s).toString()) + u' ';
         if (state == u"ready"_s) {
             s += human_count(vm.value(u"entries"_s).toInteger());
         } else {
@@ -724,15 +768,40 @@ void MainWindow::onStatus(const QCborMap& m) {
     if (!live) text += tr(" · <span style='color:#c80'>без живых обновлений</span>");
     daemon_->setText(text);
     statusTimer_.setInterval(all_ready ? 30000 : 2000);
-    if (all_ready && !allReady_) runSearch(true);  // индексация завершилась — обновить результат
+    if (all_ready && !allReady_) scheduleRefresh();  // индексация завершилась — обновить результат
     allReady_ = all_ready;
 }
 
+qint64 MainWindow::selectedCount() const {
+    qint64 n = 0;
+    for (const QItemSelectionRange& r : view_->selectionModel()->selection())
+        if (r.left() == 0) n += r.height();
+    return n;
+}
+
+void MainWindow::captureSelection() {
+    selPaths_.clear();
+    trackSel_ = false;
+    const qint64 n = selectedCount();
+    if (n <= 5000) {
+        const QStringList ps = selectedPaths();
+        if (ps.size() == n) {
+            selPaths_ = QSet<QString>(ps.begin(), ps.end());
+            trackSel_ = true;
+        }
+    }
+    if (dirty_) trackSel_ ? scheduleRefresh() : updateCountLabel();
+}
+
 void MainWindow::restoreSelection(int first, int last) {
+    if (!trackSel_) {  // догрузились строки, пути которых при выделении были неизвестны
+        captureSelection();
+        return;
+    }
     QItemSelectionModel* sm = view_->selectionModel();
     // Пусто и ничего не выделено — сверять нечего. Если строки выделены, а путей нет (после удаления
     // строки сдвинулись), выделение с чужих строк надо снять.
-    if (!trackSel_ || (selPaths_.isEmpty() && curPath_.isEmpty() && !sm->hasSelection())) return;
+    if (selPaths_.isEmpty() && curPath_.isEmpty() && !sm->hasSelection()) return;
     restoring_ = true;
     QItemSelection add, remove;
     const int lastCol = ResultModel::ColumnCount - 1;
@@ -766,7 +835,7 @@ void MainWindow::fillHistoryMenu(QMenu* m) {
     }
     const QFontMetrics fm(m->font());
     for (const QString& q : items.mid(0, 30)) {
-        QAction* a = m->addAction(fm.elidedText(q, Qt::ElideMiddle, 500));
+        QAction* a = m->addAction(fm.elidedText(q, Qt::ElideMiddle, 500).replace(u'&', u"&&"_s));
         a->setToolTip(q);
         connect(a, &QAction::triggered, this, [this, q] {
             setQuery(q);
@@ -849,15 +918,15 @@ void MainWindow::removeSelected(bool permanent) {
     for (const QModelIndex& i : rows) dirs += i.siblingAtColumn(0).data(ResultModel::IsDirRole).toBool();
 
     QStringList names;
-    for (const QString& p : top.mid(0, 10)) names << p;
+    for (const QString& p : top.mid(0, 10)) names << rich_text(p);
     if (top.size() > 10) names << tr("… и ещё %1").arg(top.size() - 10);
+    const QString list = u"<p>%1</p>"_s.arg(names.join(u"<br>"_s));
     QSettings s;
     if (permanent) {
         QMessageBox box(QMessageBox::Warning, tr("Удалить безвозвратно"),
                         tr("Удалить безвозвратно объектов: %1? Это действие нельзя отменить.").arg(top.size()),
                         QMessageBox::Yes | QMessageBox::No, this);
-        box.setInformativeText((dirs ? tr("Папки удаляются вместе со всем содержимым.\n\n") : QString()) +
-                               names.join(u'\n'));
+        box.setInformativeText((dirs ? tr("<p>Папки удаляются вместе со всем содержимым.</p>") : QString()) + list);
         box.setDefaultButton(QMessageBox::No);
         box.button(QMessageBox::Yes)->setText(tr("Удалить безвозвратно"));
         if (box.exec() != QMessageBox::Yes) return;
@@ -865,7 +934,7 @@ void MainWindow::removeSelected(bool permanent) {
         QMessageBox box(QMessageBox::Question, tr("Удалить в корзину"),
                         tr("Переместить в корзину объектов: %1?").arg(top.size()), QMessageBox::Yes | QMessageBox::No,
                         this);
-        box.setInformativeText(names.join(u'\n'));
+        box.setInformativeText(list);
         box.setDefaultButton(QMessageBox::Yes);
         box.button(QMessageBox::Yes)->setText(tr("В корзину"));
         auto* dontAsk = new QCheckBox(tr("Больше не спрашивать (Ctrl+Z вернёт удалённое)"), &box);
@@ -908,7 +977,7 @@ void MainWindow::removeSelected(bool permanent) {
         statusBar()->showMessage(permanent ? tr("Удалено безвозвратно: %1").arg(gone.size())
                                            : tr("В корзине: %1 · Ctrl+Z — восстановить").arg(gone.size()),
                                  10000);
-    if (!refreshTimer_.isActive()) refreshTimer_.start();
+    scheduleRefresh();
 }
 
 void MainWindow::restoreTrash() {
@@ -924,7 +993,7 @@ void MainWindow::restoreTrash() {
         box.exec();
     }
     statusBar()->showMessage(tr("Восстановлено из корзины: %1").arg(r.removed.size()), 6000);
-    if (!refreshTimer_.isActive()) refreshTimer_.start();
+    scheduleRefresh();
 }
 
 void MainWindow::undoLast() {
@@ -953,7 +1022,7 @@ void MainWindow::applyRenamed(const std::vector<RenameDone>& done) {
         selPaths_ = std::move(next);
         remap(curPath_, from, to);
     }
-    if (!refreshTimer_.isActive()) refreshTimer_.start();  // демон пришлёт «changed», но обновим и сами
+    scheduleRefresh();  // демон пришлёт «changed», но обновим и сами
 }
 
 // ---------------------------------------------------------------- действия с результатами
@@ -1079,7 +1148,7 @@ void MainWindow::showContextMenu(QAbstractItemView* v, const QPoint& pos) {
         m.addAction(QIcon::fromTheme(u"edit-undo"_s), tr("Восстановить из корзины (%1)").arg(lastTrash_.size()),
                     QKeySequence::Undo, this, &MainWindow::undoLast);
     m.addSeparator();
-    m.addAction(QIcon::fromTheme(u"system-search"_s), tr("Искать в «%1»").arg(isdir ? full : dir), this,
+    m.addAction(QIcon::fromTheme(u"system-search"_s), tr("Искать в «%1»").arg(printable(isdir ? full : dir).replace(u'&', u"&&"_s)), this,
                 [this, isdir, full, dir] { setFolder(isdir ? full : dir); });
     m.addSeparator();
     m.addAction(QIcon::fromTheme(u"document-properties"_s), tr("Свойства"), QKeySequence(Qt::ALT | Qt::Key_Return),

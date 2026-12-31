@@ -30,6 +30,10 @@ struct SubvolInfo {
 bool get_subvol_info(int fd, SubvolInfo& out, std::string& err);
 bool fs_uuid(int fd, FsUuid& out, std::string& err);  // BTRFS_IOC_FS_INFO
 
+// Зафиксировать текущую транзакцию: до этого свежие изменения inode лежат в памяти ядра и в дереве не видны.
+// Возвращает её номер — всё, что сделано раньше, найдётся в дереве; 0 — не удалось (например, ФС только для чтения).
+uint64_t commit_transaction(int fd);
+
 struct NestedSubvol {
     uint64_t parent_dir_ino;
     uint64_t subvol_id;

@@ -1,5 +1,6 @@
 #include "daemon.h"
 
+#include "access.h"
 #include "reconcile.h"
 #include "server.h"
 #include "watcher.h"
@@ -9,16 +10,29 @@
 #include <unistd.h>
 
 #include <QCborArray>
+#include <QCoreApplication>
 #include <QDir>
 #include <QSocketNotifier>
 #include <QtDebug>
 
+#include <algorithm>
 #include <mutex>
 #include <set>
+#include <utility>
 
 using namespace Qt::StringLiterals;
 
 namespace bx {
+namespace {
+
+using std::chrono::milliseconds;
+
+// Индекс пишется целиком (сотни мегабайт), а догон после сбоя стоит доли секунды, поэтому
+// сохраняем, только когда накопилось много изменений или давно не сохраняли.
+constexpr uint64_t kSaveMinChanges = 20000;
+constexpr auto kSaveMaxAge = std::chrono::hours(6);
+
+}  // namespace
 
 Daemon::Daemon(Options o, QObject* parent) : QObject(parent), o_(std::move(o)) {
     maint_.setMaxThreadCount(1);
@@ -69,11 +83,9 @@ bool Daemon::start() {
     mounts_timer_.setInterval(500);
     connect(&mounts_timer_, &QTimer::timeout, this, &Daemon::mounts_changed);
 
-    if (o_.save) {
-        save_timer_.setInterval(o_.save_interval_min * 60 * 1000);
-        connect(&save_timer_, &QTimer::timeout, this, [this] { save_all(false); });
-        save_timer_.start();
-    }
+    save_timer_.setInterval(o_.save_interval_min * 60 * 1000);
+    connect(&save_timer_, &QTimer::timeout, this, [this] { maintain(false); });
+    save_timer_.start();
     mounts_ = read_mountinfo();
     discover();
     return true;
@@ -111,12 +123,23 @@ Volume* Daemon::add_volume(const std::string& path, bool from_mount) {
         volumes.push_back(std::make_unique<Volume>(uint32_t(volumes.size()), path, uuid, si.treeid, device, st.dev, fd));
         v = volumes.back().get();
         v->stop = &stopping_;
-        from_mount_.push_back(from_mount);
-        busy_.push_back(0);
+        slots_.push_back({.from_mount = from_mount});
     }
     log(v, "том: подтом '" + si.name + "' (id " + std::to_string(si.treeid) + "), ФС " + uuid_str(uuid));
+    watch(v);  // до скана: изменения во время него не потеряются
     schedule(v, Task::Init);
     return v;
+}
+
+void Daemon::watch(Volume* v) {
+    if (geteuid() != 0 || watcher_->watching(v->uuid) || watch_failed_.count(v->uuid)) return;
+    std::string err;
+    if (watcher_->watch_fs(v->uuid, v->device, err)) {
+        log(nullptr, "живые изменения: fanotify на ФС " + uuid_str(v->uuid) + " (" + v->device + ")");
+    } else {
+        watch_failed_.insert(v->uuid);
+        log(nullptr, "fanotify недоступен на ФС " + uuid_str(v->uuid) + ": " + err + " — только догон при запуске");
+    }
 }
 
 void Daemon::discover() {
@@ -132,63 +155,82 @@ void Daemon::discover() {
     }
 }
 
-void Daemon::schedule(Volume* v, Task t) {
-    if (busy_[v->id]) return;  // уже в работе; догон всё равно увидит свежие изменения
-    busy_[v->id] = 1;
+void Daemon::schedule(Volume* v, Task t, uint64_t save_gen) {
+    if (stopping_ || v->state == VolState::Removed) return;
+    Slot& slot = slots_[v->id];
+    if (slot.busy) {
+        if (t == Task::CatchUp) slot.catch_up_again = true;
+        return;
+    }
+    slot.busy = true;
     const std::string dir = o_.state_dir;
     const bool use_saved = o_.save;
-    maint_.start([this, v, t, dir, use_saved] {
+    maint_.start([this, v, t, dir, use_saved, save_gen] {
+        if (stopping_) return;
         std::string msg;
-        bool ok = false;
-        if (t == Task::Init) {
-            v->state = VolState::Loading;
-            std::string lmsg;
-            if (use_saved && v->load(dir, lmsg)) {
+        bool ok = false, renumbered = false;
+        if (v->state == VolState::Removed) {
+            v->drop();
+        } else if (t == Task::Save) {
+            renumbered = v->compact();
+            ok = !use_saved || v->save(dir, save_gen, msg);
+            if (ok && use_saved) v->generation = save_gen;
+            if (renumbered) msg += msg.empty() ? "индекс сжат" : " (после сжатия)";
+        } else {
+            bool have = false;
+            if (t == Task::CatchUp) {
+                have = v->has_index();
+            } else if (use_saved) {
+                v->set_state(VolState::Loading);
+                std::string lmsg;
+                have = v->load(dir, lmsg);
                 log(v, lmsg);
-                v->state = VolState::CatchingUp;
+            }
+            if (have) {
+                v->set_state(VolState::CatchingUp);
                 ok = v->catch_up(msg);
-            } else {
-                if (use_saved) log(v, lmsg);
-                v->state = VolState::Scanning;
+                if (!ok && !stopping_) log(v, msg + " — сканирую заново");
+            }
+            if (!ok && !stopping_) {
+                v->set_state(VolState::Scanning);
                 ok = v->full_scan(msg);
             }
-        } else {
-            v->state = VolState::CatchingUp;
-            ok = v->catch_up(msg);
         }
-        QMetaObject::invokeMethod(this, [this, v, ok, msg] { task_done(v, ok, msg); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(
+            this, [this, v, t, ok, renumbered, msg] { task_done(v, t, ok, renumbered, msg); }, Qt::QueuedConnection);
     });
 }
 
-void Daemon::task_done(Volume* v, bool ok, const std::string& msg) {
-    busy_[v->id] = 0;
-    log(v, msg);
-    if (!ok) {
-        v->state = VolState::Error;
+void Daemon::task_done(Volume* v, Task t, bool ok, bool renumbered, const std::string& msg) {
+    Slot& slot = slots_[v->id];
+    slot.busy = false;
+    if (!msg.empty()) log(v, msg);
+    if (v->state == VolState::Removed) {
+        maint_.start([v] { v->drop(); });
         return;
     }
-    after_ready(v);
+    if (t == Task::Save) {
+        slot.saved_at = std::chrono::steady_clock::now();  // и при ошибке: не повторять запись каждые 10 минут
+        if (renumbered) server_->notify_changed();
+    } else if (ok) {
+        after_ready(v);
+    } else {
+        v->set_state(VolState::Error);
+    }
+    if (std::exchange(slot.catch_up_again, false)) schedule(v, Task::CatchUp);
 }
 
 void Daemon::after_ready(Volume* v) {
-    v->state = VolState::Ready;
-    apply_mountpoints(v);
+    v->set_state(VolState::Ready);
+    if (!apply_mountpoints(v)) mounts_timer_.start();
     if (v->privileged) add_nested(v);
-    if (live_ok_ && geteuid() == 0 && !watcher_->watching(v->uuid)) {
-        std::string err;
-        if (watcher_->watch_fs(v->uuid, v->device, err))
-            log(nullptr, "живые изменения: fanotify на ФС " + uuid_str(v->uuid) + " (" + v->device + ")");
-        else {
-            live_ok_ = false;
-            log(nullptr, "fanotify недоступен: " + err + " — только догон при запуске");
-        }
-    }
     server_->notify_changed();
+    if (o_.save && v->saved_version == Volume::kNeverSaved) schedule(v, Task::Save, v->generation);
 }
 
-void Daemon::apply_mountpoints(Volume* v) {
+bool Daemon::apply_mountpoints(Volume* v) {
     // Точки монтирования внутри тома, для которых этот том — самый глубокий владелец.
-    std::set<std::string> inside;
+    std::vector<std::pair<std::string, uint64_t>> found;  // путь и inode, если это может быть bind того же каталога
     for (const auto& m : mounts_) {
         if (m.mountpoint == v->path || !path_within(m.mountpoint, v->path)) continue;
         const Volume* owner = nullptr;
@@ -197,20 +239,21 @@ void Daemon::apply_mountpoints(Volume* v) {
                 (!owner || o->path.size() > owner->path.size()))
                 owner = o.get();
         if (owner != v) continue;
+        FsStat st;
+        const bool same_dev =
+            m.fstype == "btrfs" && stat_at(AT_FDCWD, m.mountpoint.c_str(), st) && st.exists && st.dev == v->dev;
+        found.emplace_back(m.mountpoint, same_dev ? st.a.ino : 0);
+    }
+    const auto lk = v->write_lock(milliseconds(100));
+    if (!lk.owns_lock()) return false;  // главный поток не должен ждать конца догона
+    std::set<std::string> inside;
+    Reconciler rec(v->index, v->dev, nullptr, v->fd);
+    for (const auto& [mp, ino] : found) {
+        const uint32_t idx = v->index.lookup(mp);
         // Bind-монтирование того же каталога того же подтома (systemd ProtectSystem/ReadWritePaths,
         // ручной bind ro) показывает то же содержимое — ничего не скрывает.
-        FsStat st;
-        if (m.fstype == "btrfs" && stat_at(AT_FDCWD, m.mountpoint.c_str(), st) && st.exists && st.dev == v->dev) {
-            std::shared_lock lk(v->mu);
-            const uint32_t idx = v->index.lookup(m.mountpoint);
-            if (idx != kNone && v->index.entries[idx].ino == st.a.ino) continue;
-        }
-        inside.insert(m.mountpoint);
-    }
-    std::unique_lock lk(v->mu);
-    Reconciler rec(v->index, v->dev);
-    for (const auto& mp : inside) {
-        const uint32_t idx = v->index.lookup(mp);
+        if (ino && idx != kNone && v->index.entries[idx].ino == ino) continue;
+        inside.insert(mp);
         if (idx != kNone) rec.set_mountpoint(idx, true);
     }
     for (uint32_t i = 1; i < v->index.entries.size(); ++i) {
@@ -218,6 +261,7 @@ void Daemon::apply_mountpoints(Volume* v) {
         if ((e.flags & (kMountpoint | kDeleted)) == kMountpoint && !inside.count(v->index.path(i)))
             rec.set_mountpoint(i, false);  // отмонтировали — содержимое снова индексируется
     }
+    return true;
 }
 
 void Daemon::add_nested(Volume* v) {
@@ -228,7 +272,8 @@ void Daemon::add_nested(Volume* v) {
         if (find_volume(v->uuid, r.child_id)) continue;
         std::string path;
         {
-            std::shared_lock lk(v->mu);
+            const auto lk = v->read_lock(milliseconds(1000));
+            if (!lk.owns_lock()) return;
             const uint32_t d = v->index.dir_for_ino(r.dirid);
             if (d == kNone) continue;
             path = v->index.path(d);
@@ -238,59 +283,90 @@ void Daemon::add_nested(Volume* v) {
     }
 }
 
-void Daemon::save_all(bool final) {
-    if (!o_.save) return;
-    watcher_->drain();  // всё, что уже случилось, — в индексе
+void Daemon::maintain(bool final) {
+    // Номер транзакции берём до разбора событий: всё, что в неё попало, к концу разбора уже в индексе.
+    // Минус один — текущая транзакция ещё может пополниться.
+    std::vector<uint64_t> gen(volumes.size());
     for (auto& v : volumes) {
-        if (v->state != VolState::Ready) continue;
-        {
-            std::shared_lock lk(v->mu);
-            if (v->index.version == v->saved_version && !final) continue;
-        }
-        // При живом наблюдении индекс актуален на текущую транзакцию; без него — на момент скана.
-        const uint64_t gen = (watcher_->watching(v->uuid) && v->privileged) ? v->current_generation() : v->generation.load();
-        bool compacted = false;
-        std::string msg;
-        if (v->save(o_.state_dir, gen, compacted, msg)) v->generation = gen;
-        log(v.get(), msg);
-        if (compacted) server_->notify_changed();
+        gen[v->id] = v->generation;
+        if (v->state != VolState::Ready || !v->privileged || !watcher_->watching(v->uuid)) continue;
+        if (const uint64_t g = v->current_generation()) gen[v->id] = std::max(gen[v->id], g - 1);
     }
+    watcher_->drain();
+    for (auto& v : volumes) {
+        const Slot& slot = slots_[v->id];
+        if (v->state != VolState::Ready || (slot.busy && !final)) continue;
+        // Часть событий ещё не применена или пропущена — их покроет догон с прежнего номера.
+        const uint64_t g =
+            slot.busy || slot.catch_up_again || watcher_->has_deferred(v.get()) ? v->generation.load() : gen[v->id];
+        uint64_t version = 0, live = 0;
+        bool sparse = false;
+        {
+            const auto lk = v->read_lock(milliseconds(final ? 5000 : 50));
+            if (!lk.owns_lock()) continue;
+            version = v->index.version;
+            live = v->index.live;
+            sparse = v->index.needs_compaction();
+        }
+        const uint64_t saved = v->saved_version;
+        const bool changed = version != saved;
+        if (final) {
+            std::string msg;
+            if (!o_.save || !changed) continue;
+            v->compact();
+            if (v->save(o_.state_dir, g, msg)) v->generation = g;
+            log(v.get(), msg);
+            continue;
+        }
+        const bool due = saved == Volume::kNeverSaved || version - saved > std::max(kSaveMinChanges, live / 50) ||
+                         (changed && std::chrono::steady_clock::now() - slot.saved_at > kSaveMaxAge);
+        if (sparse || (o_.save && due)) schedule(v.get(), Task::Save, g);
+    }
+}
+
+void Daemon::retire(Volume* v) {
+    v->state = VolState::Removed;
+    if (!slots_[v->id].busy) maint_.start([v] { v->drop(); });  // занятый освободит task_done
 }
 
 void Daemon::mounts_changed() {
     mounts_ = read_mountinfo();
-    // Пропавшие точки монтирования томов
+    // Пропавшие точки монтирования томов и вложенные в них подтома
     for (auto& v : volumes) {
-        if (!from_mount_[v->id] || v->state == VolState::Removed) continue;
+        if (v->state == VolState::Removed) continue;
         bool still = false;
-        for (const auto& m : mounts_)
-            if (m.mountpoint == v->path && m.fstype == "btrfs") still = true;
+        if (slots_[v->id].from_mount) {
+            for (const auto& m : mounts_) still |= m.mountpoint == v->path && m.fstype == "btrfs";
+        } else {
+            FsStat st;
+            still = stat_at(AT_FDCWD, v->path.c_str(), st) && st.exists && st.dev == v->dev;
+        }
         if (!still) {
             log(v.get(), "том отмонтирован");
-            v->state = VolState::Removed;
+            retire(v.get());
         }
     }
     discover();
     for (auto& v : volumes)
-        if (v->state == VolState::Ready) apply_mountpoints(v.get());
+        if (v->state == VolState::Ready && !apply_mountpoints(v.get())) mounts_timer_.start();
     server_->notify_changed();
 }
 
 void Daemon::shutdown() {
     save_timer_.stop();
-    stopping_ = true;  // идущий догон прервётся, не дожидаясь конца
+    server_->shutdown();  // поиски держат индексы — завершить их первыми
+    stopping_ = true;     // идущий догон прервётся, не дожидаясь конца
     maint_.waitForDone();
-    save_all(true);
+    QCoreApplication::sendPostedEvents(this);  // итоги завершившихся задач
+    maintain(true);
 }
 
-QCborMap Daemon::status() {
+QCborMap Daemon::status(const Access& access) {
     QCborArray vols;
     for (auto& v : volumes) {
+        if (!access.reaches(v->path)) continue;
         uint64_t entries = 0;
-        {
-            std::shared_lock lk(v->mu, std::try_to_lock);
-            if (lk.owns_lock()) entries = v->index.live;
-        }
+        if (const auto lk = v->read_lock(milliseconds(0)); lk.owns_lock()) entries = v->index.live;
         vols.append(QCborMap{{u"path"_s, QString::fromStdString(v->path)},
                              {u"subvol"_s, qint64(v->subvol)},
                              {u"uuid"_s, QString::fromStdString(uuid_str(v->uuid))},

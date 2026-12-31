@@ -60,15 +60,37 @@ std::shared_ptr<Regex> Regex::compile(std::string_view pattern, bool case_sensit
     return r;
 }
 
-bool Regex::match(std::string_view subject) const {
+Regex::Result Regex::match(std::string_view subject) const {
+    // Лимит на одно имя: обычным выражениям хватает с большим запасом, а «катастрофические»
+    // вроде (.|.)*x обрываются, вместо того чтобы занимать все ядра.
     struct Md {
         pcre2_match_data* md = pcre2_match_data_create(1, nullptr);
-        ~Md() { pcre2_match_data_free(md); }
+        pcre2_match_context* ctx = pcre2_match_context_create(nullptr);
+        pcre2_jit_stack* stack = pcre2_jit_stack_create(32 * 1024, 1024 * 1024, nullptr);
+        Md() {
+            if (!ctx) return;
+            pcre2_set_match_limit(ctx, 100000);
+            pcre2_set_depth_limit(ctx, 100000);
+            pcre2_set_heap_limit(ctx, 16 * 1024);  // КиБ
+            if (stack) pcre2_jit_stack_assign(ctx, nullptr, stack);
+        }
+        ~Md() {
+            pcre2_match_data_free(md);
+            pcre2_match_context_free(ctx);
+            pcre2_jit_stack_free(stack);
+        }
     };
     thread_local Md md;
     const int rc = pcre2_match(static_cast<pcre2_code*>(code_), reinterpret_cast<PCRE2_SPTR>(subject.data()),
-                               subject.size(), 0, 0, md.md, nullptr);
-    return rc >= 0;
+                               subject.size(), 0, 0, md.md, md.ctx);
+    if (rc >= 0) return Result::Yes;
+    switch (rc) {
+        case PCRE2_ERROR_MATCHLIMIT:
+        case PCRE2_ERROR_DEPTHLIMIT:
+        case PCRE2_ERROR_HEAPLIMIT:
+        case PCRE2_ERROR_JIT_STACKLIMIT: return Result::TooComplex;
+        default: return Result::No;  // нет совпадения или имя — не UTF-8
+    }
 }
 
 Regex::~Regex() { pcre2_code_free(static_cast<pcre2_code*>(code_)); }

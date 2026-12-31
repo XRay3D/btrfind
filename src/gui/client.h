@@ -26,6 +26,7 @@ class Client : public QObject {
     Q_OBJECT
 public:
     explicit Client(QString socket_path, QObject* parent = nullptr);
+    ~Client() override;
 
     void connectToDaemon();
     bool isConnected() const { return sock_.state() == QLocalSocket::ConnectedState; }

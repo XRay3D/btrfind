@@ -14,7 +14,8 @@ class Regex {
 public:
     // PCRE2_UTF (+ PCRE2_CASELESS без учёта регистра), JIT-компиляция.
     static std::shared_ptr<Regex> compile(std::string_view pattern, bool case_sensitive, std::string& err);
-    bool match(std::string_view subject) const;  // потокобезопасно (match_data на поток)
+    enum class Result { No, Yes, TooComplex };  // TooComplex — исчерпан лимит перебора вариантов
+    Result match(std::string_view subject) const;  // потокобезопасно (данные сопоставления — на поток)
     ~Regex();
     Regex(const Regex&) = delete;
     Regex& operator=(const Regex&) = delete;

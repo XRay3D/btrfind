@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
                              u"Каталог для сохранённых индексов."_s, u"dir"_s,
                              u"/var/lib/btrfind"_s);
     QCommandLineOption nosave(u"no-save"_s, u"Не сохранять и не загружать индексы."_s);
-    QCommandLineOption interval(u"save-interval"_s, u"Интервал сохранения, минут."_s,
+    QCommandLineOption interval(u"save-interval"_s, u"Как часто проверять, пора ли сохранить индексы, минут."_s,
                                 u"min"_s, u"10"_s);
     p.addOptions({socket, state, nosave, interval});
     p.process(app);

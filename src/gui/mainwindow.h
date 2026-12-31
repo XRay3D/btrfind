@@ -6,6 +6,7 @@
 #include "rename.h"
 
 #include <QCborMap>
+#include <QElapsedTimer>
 #include <QMainWindow>
 #include <QModelIndexList>
 #include <QSet>
@@ -56,11 +57,17 @@ signals:
 protected:
     void closeEvent(QCloseEvent* e) override;
     void changeEvent(QEvent* e) override;
+    void showEvent(QShowEvent* e) override;
     bool eventFilter(QObject* o, QEvent* e) override;
 
 private:
     void buildMenus();
     void runSearch(bool refresh = false);
+    // Фоновое обновление: не чаще, чем позволяет стоимость поиска, и только пока окно видно.
+    void scheduleRefresh();
+    void refreshNow();
+    void captureSelection();  // запомнить, какие файлы выделены
+    qint64 selectedCount() const;
     void onResult(qint64 id, qint64 total, double ms, const QString& error, const QCborMap& m);
     void onStatus(const QCborMap& m);
     void showContextMenu(QAbstractItemView* v, const QPoint& pos);
@@ -112,7 +119,10 @@ private:
     QSet<QString> selPaths_;  // выделение «по файлам», а не по номерам строк
     QString curPath_;
     bool restoring_ = false;
-    bool trackSel_ = true;  // selPaths_ отражает выделение (false — выделено слишком много, например Ctrl+A)
+    // selPaths_ отражает выделение. false — выделено слишком много (Ctrl+A) или строки ещё не загружены:
+    // пути неизвестны, поэтому до снятия выделения результат не обновляется — иначе строки сдвинулись бы
+    // и выделенными оказались другие файлы.
+    bool trackSel_ = true;
     std::vector<RenameDone> lastRename_;  // последняя партия — для отмены
     std::vector<TrashedItem> lastTrash_;
     enum class LastOp { None, Rename, Trash } lastOp_ = LastOp::None;
@@ -123,6 +133,10 @@ private:
     bool sortDescCol_ = false;
     qint64 pendingId_ = -1;
     bool refresh_ = false;
+    bool waiting_ = false;       // ответ на поиск ещё не пришёл
+    bool dirty_ = false;         // индекс изменился после показанного результата
+    bool staleRetried_ = false;  // устаревшие строки уже вызвали обновление
+    QElapsedTimer sinceResult_;
     bool allReady_ = false;
     int viewMode_ = -1;
     int wheelAcc_ = 0;
@@ -130,6 +144,8 @@ private:
     qint64 total_ = 0, totalBytes_ = 0, totalFiles_ = 0, totalDirs_ = 0;
     double ms_ = 0;
     QString error_;
+    bool timeout_ = false;  // поиск прерван по лимиту времени
+    qint64 skipped_ = 0;    // имён, на которых регулярное выражение оказалось слишком сложным
     QStringList busy_;  // тома, индекс которых обновляется: результат по ним неполный
     qint64 sumTag_ = 0;
     qint64 selCount_ = 0, selBytes_ = -1, selFiles_ = 0, selDirs_ = 0;

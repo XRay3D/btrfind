@@ -18,6 +18,9 @@
 
 namespace bx {
 
+constexpr size_t kMaxQueryBytes = 16 * 1024;
+constexpr size_t kMaxTerms = 256;  // каждое условие проверяется на каждом имени
+
 struct QueryOptions {
     bool case_sensitive = false;
     bool regex = false;       // весь запрос — одно регулярное выражение
@@ -41,6 +44,7 @@ struct Term {
 struct Query {
     std::vector<std::vector<Term>> groups;  // И по группам, ИЛИ внутри группы
     std::string error;
+    bool has_regex = false;
     bool no_pool_scan = false;  // запретить префильтр memmem по пулу (тесты/отладка)
     bool ok() const { return error.empty(); }
     bool match_all() const { return groups.empty(); }

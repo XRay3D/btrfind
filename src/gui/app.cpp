@@ -1,5 +1,6 @@
 #include "app.h"
 
+#include "client.h"
 #include "mainwindow.h"
 
 #include <QApplication>
@@ -12,7 +13,8 @@ using namespace Qt::StringLiterals;
 
 namespace bx {
 
-AppController::AppController(Client* client, QObject* parent) : QObject(parent), c_(client) {
+AppController::AppController(QString socket_path, QObject* parent)
+    : QObject(parent), socket_(std::move(socket_path)) {
     trayMenu_ = new QMenu();
     trayMenu_->addAction(QIcon::fromTheme(u"system-search"_s), tr("Показать окно"), this, [this] {
         if (MainWindow* w = current()) w->bringToFront();
@@ -39,7 +41,10 @@ MainWindow* AppController::current() const {
 }
 
 MainWindow* AppController::newWindow(MainWindow* from) {
-    auto* w = new MainWindow(c_);
+    // Демон помнит один результат на подключение, поэтому общее подключение окна отбирали бы друг у друга.
+    auto* client = new Client(socket_);
+    auto* w = new MainWindow(client);
+    client->setParent(w);
     w->setAttribute(Qt::WA_DeleteOnClose);
     // Последнее окно при включённом трее прячется, а не закрывается; остальные закрываются как обычно.
     w->hideOnClose = [this] {
@@ -67,6 +72,7 @@ MainWindow* AppController::newWindow(MainWindow* from) {
     }
     w->show();
     if (from) w->bringToFront();
+    client->connectToDaemon();
     return w;
 }
 

@@ -61,6 +61,7 @@ signals:
     void sortRequested(const QString& key, bool desc);
     void sortUnavailable(int column);
     void rowsLoaded(int first, int last);  // строки получены от демона
+    void rowsOutdated();                   // часть строк устарела: результат пора обновить
 
 private:
     struct Row {

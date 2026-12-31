@@ -23,6 +23,16 @@ ReadWritePaths=/var/lib/btrfind /run/btrfind
 PrivateTmp=no
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @reboot @swap
+# Не включать: ProtectKernelModules (прячет /usr/lib/modules от индекса), ProtectClock и PrivateDevices
+# (закрывают устройство ФС), MemoryDenyWriteExecute (JIT регулярных выражений).
+LimitNOFILE=4096
 TimeoutStopSec=60
 Restart=on-failure
 RestartSec=5

@@ -6,6 +6,8 @@
 #include "index.h"
 
 #include <atomic>
+#include <chrono>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -30,14 +32,22 @@ public:
     const DevId dev;
     const int fd;  // корень подтома
 
-    Index index;                      // защищён mu
+    Index index;  // защищён read_lock()/write_lock()
+    using ReadLock = std::shared_lock<std::shared_timed_mutex>;
+    using WriteLock = std::unique_lock<std::shared_timed_mutex>;
     // С таймаутом: поиск и события не ждут бесконечно, пока догон/скан держит индекс.
-    mutable std::shared_timed_mutex mu;
+    // Читатели уступают ждущему писателю, иначе поток поисков не дал бы индексу обновиться.
+    ReadLock read_lock(std::chrono::milliseconds wait) const;
+    WriteLock write_lock();
+    WriteLock write_lock(std::chrono::milliseconds wait);
+
     const std::atomic<bool>* stop = nullptr;  // флаг остановки демона (прерывает догон)
     std::atomic<VolState> state{VolState::Pending};
+    bool set_state(VolState s);  // false — том уже отмонтирован (Removed — навсегда)
     std::atomic<uint64_t> generation{0};  // все изменения до этой транзакции отражены в индексе
     std::atomic<bool> privileged{true};   // доступны ioctl дерева (root)
-    uint64_t saved_version = 0;           // index.version при последнем сохранении
+    static constexpr uint64_t kNeverSaved = UINT64_MAX;
+    std::atomic<uint64_t> saved_version{kNeverSaved};  // index.version при последнем сохранении
     std::vector<NestedSubvol> nested;     // вложенные подтома из последнего скана
 
     std::string state_file(const std::string& dir) const;
@@ -47,8 +57,17 @@ public:
     bool load(const std::string& dir, std::string& log);
     bool full_scan(std::string& log);
     bool catch_up(std::string& log);
-    // Сохранение (сжатие при необходимости). compacted=true — индексы записей изменились.
-    bool save(const std::string& dir, uint64_t gen, bool& compacted, std::string& log);
+    bool compact();  // если накопилось много удалённых; true — номера записей изменились
+    bool save(const std::string& dir, uint64_t gen, std::string& log);
+    void drop();  // освободить память отмонтированного тома
+    bool has_index() const;
+
+private:
+    uint64_t settled_generation() const;
+    void replace_index(Index&& nx);
+
+    mutable std::shared_timed_mutex mu_;
+    mutable std::atomic<int> writers_waiting_{0};
 };
 
 }  // namespace bx

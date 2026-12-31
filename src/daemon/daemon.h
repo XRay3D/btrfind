@@ -12,8 +12,10 @@
 #include <QTimer>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <memory>
+#include <set>
 #include <shared_mutex>
 #include <string>
 
@@ -23,6 +25,7 @@ namespace bx {
 
 class Server;
 class Watcher;
+struct Access;
 
 class Daemon : public QObject {
     Q_OBJECT
@@ -44,20 +47,28 @@ public:
     std::shared_mutex volumes_mu;
     std::deque<std::unique_ptr<Volume>> volumes;
 
-    QCborMap status();
+    QCborMap status(const Access& access);  // только тома, до которых пользователь может дойти
 
 private:
-    enum class Task { Init, CatchUp };
+    enum class Task { Init, CatchUp, Save };
+    struct Slot {  // состояние обслуживания тома (только главный поток)
+        bool from_mount = false;
+        bool busy = false;            // задача тома в очереди или выполняется
+        bool catch_up_again = false;  // догон понадобился, пока том был занят
+        std::chrono::steady_clock::time_point saved_at = std::chrono::steady_clock::now();
+    };
 
     void discover();
     Volume* find_volume(const FsUuid& uuid, uint64_t subvol);
     Volume* add_volume(const std::string& path, bool from_mount);
-    void schedule(Volume* v, Task t);
-    void task_done(Volume* v, bool ok, const std::string& log);
+    void schedule(Volume* v, Task t, uint64_t save_gen = 0);
+    void task_done(Volume* v, Task t, bool ok, bool renumbered, const std::string& msg);
+    void watch(Volume* v);
+    void retire(Volume* v);  // том исчез: убрать из поиска и освободить память
     void after_ready(Volume* v);
-    void apply_mountpoints(Volume* v);
+    bool apply_mountpoints(Volume* v);  // false — индекс занят, повторить позже
     void add_nested(Volume* v);
-    void save_all(bool final);
+    void maintain(bool final);  // сжатие и сохранение индексов
     void mounts_changed();
     void log(Volume* v, const std::string& msg);
 
@@ -70,9 +81,8 @@ private:
     QSocketNotifier* mounts_sn_ = nullptr;
     int mounts_fd_ = -1;
     std::vector<MountInfo> mounts_;
-    std::vector<bool> from_mount_;
-    std::vector<char> busy_;  // задача тома в очереди/выполняется
-    bool live_ok_ = true;     // fanotify доступен
+    std::vector<Slot> slots_;         // по Volume::id
+    std::set<FsUuid> watch_failed_;   // ФС, где fanotify недоступен
     std::atomic<bool> stopping_{false};
 };
 

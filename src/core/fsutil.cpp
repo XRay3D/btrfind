@@ -1,8 +1,10 @@
 #include "fsutil.h"
 
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -20,7 +22,34 @@ struct LinuxDirent64 {
     unsigned char d_type;
     char d_name[];
 };
+
+// ACL каталога dirfd/name. /proc/self/fd — потому что dirfd может быть O_PATH.
+std::string read_acl(int dirfd, const char* name) {
+    char path[PATH_MAX];
+    int n;
+    if (dirfd == AT_FDCWD || name[0] == '/')
+        n = snprintf(path, sizeof path, "%s", name);
+    else
+        n = snprintf(path, sizeof path, "/proc/self/fd/%d/%s", dirfd, name);
+    if (n < 0 || size_t(n) >= sizeof path) return {};
+    char buf[4096];
+    const char* attr = "system.posix_acl_access";
+    ssize_t r = lgetxattr(path, attr, buf, sizeof buf);
+    if (r >= 0) return std::string(buf, size_t(r));
+    if (errno != ERANGE) return {};
+    std::string big(65536, '\0');
+    r = lgetxattr(path, attr, big.data(), big.size());
+    big.resize(r > 0 ? size_t(r) : 0);
+    return big;
+}
 }  // namespace
+
+int open_beneath(int dirfd, const char* rel, int flags) {
+    open_how how{};
+    how.flags = uint64_t(flags | O_CLOEXEC);
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    return int(syscall(SYS_openat2, dirfd, rel, &how, sizeof how));
+}
 
 bool stat_at(int dirfd, const char* name, FsStat& out) {
     out = FsStat{};
@@ -38,6 +67,7 @@ bool stat_at(int dirfd, const char* name, FsStat& out) {
     out.a.mode = sx.stx_mode;
     out.a.uid = sx.stx_uid;
     out.a.gid = sx.stx_gid;
+    if (out.a.dir) out.acl = read_acl(dirfd, name);
     out.dev = {sx.stx_dev_major, sx.stx_dev_minor};
     out.mount_root = (sx.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT) && (sx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
     return true;

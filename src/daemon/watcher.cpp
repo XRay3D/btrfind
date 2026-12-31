@@ -10,16 +10,20 @@
 #include <QByteArray>
 #include <QSocketNotifier>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <map>
-#include <mutex>
+#include <set>
+#include <string_view>
+#include <utility>
 
 namespace bx {
 namespace {
 
 constexpr int kBtrfsFidMin = 0x4d, kBtrfsFidMax = 0x4f;  // FILEID_BTRFS_*: objectid, root_objectid, ...
+constexpr int kReadsPerTurn = 8;         // затем — вернуться в цикл событий: запросы клиентов не ждут
+constexpr size_t kMaxDeferred = 200000;  // больше — дешевле догнать по generation
 constexpr uint64_t kMask = FAN_CREATE | FAN_DELETE | FAN_RENAME | FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_ONDIR;
 
 }  // namespace
@@ -28,11 +32,7 @@ Watcher::Watcher(Resolver r, QObject* parent) : QObject(parent), resolve_(std::m
     deferTimer_ = new QTimer(this);
     deferTimer_->setSingleShot(true);
     deferTimer_->setInterval(500);
-    connect(deferTimer_, &QTimer::timeout, this, [this] {
-        std::vector<Item> items;
-        items.swap(deferred_);
-        if (apply(items)) emit changed();
-    });
+    connect(deferTimer_, &QTimer::timeout, this, &Watcher::apply_deferred);
 }
 
 Watcher::~Watcher() {
@@ -71,13 +71,25 @@ bool Watcher::watch_fs(const FsUuid& uuid, const std::string& device, std::strin
     }
     Group* raw = g.get();
     g->sn = new QSocketNotifier(g->fan, QSocketNotifier::Read, this);
-    connect(g->sn, &QSocketNotifier::activated, this, [this, raw] { read_events(*raw); });
+    connect(g->sn, &QSocketNotifier::activated, this, [this, raw] { read_events(*raw, kReadsPerTurn); });
     groups_.push_back(std::move(g));
     return true;
 }
 
 void Watcher::drain() {
-    for (auto& g : groups_) read_events(*g);
+    for (auto& g : groups_)
+        for (int n = 0; n < 1000 && !read_events(*g, kReadsPerTurn); ++n) {}
+    apply_deferred();
+}
+
+bool Watcher::has_deferred(const Volume* v) const {
+    return std::any_of(deferred_.begin(), deferred_.end(), [v](const Item& it) { return it.vol == v; });
+}
+
+void Watcher::apply_deferred() {
+    std::vector<Item> items;
+    items.swap(deferred_);
+    if (apply(items)) emit changed();
 }
 
 bool Watcher::apply(std::vector<Item>& items) {
@@ -89,76 +101,87 @@ bool Watcher::apply(std::vector<Item>& items) {
         const VolState st = v->state.load();
         size_t j = i;
         while (j < items.size() && items[j].vol == v) ++j;
-        if (st == VolState::Pending || st == VolState::Loading || st == VolState::Removed) {
+        if (st == VolState::Removed) {
             i = j;
             continue;
         }
-        std::unique_lock lk(v->mu, std::defer_lock);
-        if (!lk.try_lock_for(std::chrono::milliseconds(100))) {
-            // Индекс занят (догон/скан) — не блокировать главный поток; повторим позже.
+        // До конца загрузки или первого скана события копятся: догон мог начаться раньше них.
+        const bool early = st == VolState::Pending || st == VolState::Loading || st == VolState::Scanning;
+        Volume::WriteLock lk;
+        if (!early) lk = v->write_lock(std::chrono::milliseconds(100));
+        if (!lk.owns_lock()) {
+            // Индекс занят — не блокировать главный поток; повторим позже.
             for (; i < j; ++i) deferred_.push_back(std::move(items[i]));
-            if (deferred_.size() > 200000) {  // слишком много — дешевле догнать по generation
-                deferred_.clear();
+            if (deferred_.size() > kMaxDeferred) {
+                std::erase_if(deferred_, [v](const Item& it) { return it.vol == v; });
                 emit overflow(QByteArray(reinterpret_cast<const char*>(v->uuid.data()), 16));
-            } else {
-                deferTimer_->start();
             }
+            if (!deferred_.empty()) deferTimer_->start();
             continue;
         }
-        if (v->index.entries.empty()) {  // первый скан ещё идёт — изменения подхватит догон после него
+        if (v->index.entries.empty()) {
             i = j;
             continue;
         }
-        Reconciler rec(v->index, v->dev);
+        const uint64_t version = v->index.version;
+        Reconciler rec(v->index, v->dev, nullptr, v->fd);
+        // Сверка читает текущее состояние диска, поэтому повтор того же имени в пачке не нужен.
+        std::set<std::pair<uint64_t, std::string_view>> seen;
+        uint64_t open_ino = 0;
+        int dirfd = -1;
         for (; i < j; ++i) {
             Item& it = items[i];
-            if (i > 0 && items[i - 1].vol == v && items[i - 1].dir_ino == it.dir_ino && items[i - 1].name == it.name &&
-                items[i - 1].handle == it.handle)
-                continue;  // повтор (например, серия CLOSE_WRITE)
-            const int dirfd = open_by_handle_at(v->fd, reinterpret_cast<file_handle*>(it.handle.data()),
-                                                O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (!seen.emplace(it.dir_ino, it.name).second) continue;
+            if (dirfd < 0 || open_ino != it.dir_ino) {
+                if (dirfd >= 0) close(dirfd);
+                dirfd = open_by_handle_at(v->fd, reinterpret_cast<file_handle*>(it.handle.data()),
+                                          O_PATH | O_DIRECTORY | O_CLOEXEC);
+                open_ino = it.dir_ino;
+            }
             if (dirfd < 0) continue;  // каталог уже удалён — его удаление придёт отдельным событием
             const uint32_t dir = v->index.dir_for_ino(it.dir_ino);
             if (dir != kNone) {
                 rec.reconcile_name(dir, dirfd, it.name);
+                // Вместе с содержимым меняется и дата самого каталога.
+                if (seen.emplace(it.dir_ino, ".").second && v->index.alive(dir)) rec.reconcile_name(dir, dirfd, ".");
                 ++stats.applied;
-                any = true;
-            } else {
-                // Каталог неизвестен индексу: найти ближайшего известного предка и сверить от него.
-                std::string pth = fd_path(dirfd), child;
-                uint32_t anc = kNone;
-                while (path_within(pth, v->path)) {
-                    anc = v->index.lookup(pth);
-                    if (anc != kNone || pth == v->path) break;
-                    const size_t slash = pth.rfind('/');
-                    child = pth.substr(slash + 1);
-                    pth = slash == 0 ? "/" : pth.substr(0, slash);
-                }
-                if (anc != kNone && !child.empty()) {
-                    const int afd = open(pth.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-                    if (afd >= 0) {
-                        rec.reconcile_name(anc, afd, child);
-                        close(afd);
-                        any = true;
-                    }
-                } else {
-                    ++stats.unknown;
-                }
+                continue;
             }
-            close(dirfd);
+            // Каталог неизвестен индексу: найти ближайшего известного предка и сверить от него.
+            std::string pth = fd_path(dirfd), child;
+            uint32_t anc = kNone;
+            while (path_within(pth, v->path)) {
+                anc = v->index.lookup(pth);
+                if (anc != kNone || pth == v->path) break;
+                const size_t slash = pth.rfind('/');
+                child = pth.substr(slash + 1);
+                pth = slash == 0 ? "/" : pth.substr(0, slash);
+            }
+            const int afd = anc != kNone && !child.empty() ? rec.open_dir(anc) : -1;
+            if (afd >= 0) {
+                rec.reconcile_name(anc, afd, child);
+                close(afd);
+            } else {
+                ++stats.unknown;
+            }
         }
+        if (dirfd >= 0) close(dirfd);
+        any |= v->index.version != version;
     }
     return any;
 }
 
-void Watcher::read_events(Group& g) {
+bool Watcher::read_events(Group& g, int max_reads) {
     alignas(fanotify_event_metadata) static char buf[256 * 1024];
     std::vector<Item> items;
-    bool overflowed = false;
+    bool overflowed = false, empty = false;
 
-    for (;;) {
+    for (int k = 0; k < max_reads; ++k) {
         const ssize_t n = read(g.fan, buf, sizeof buf);
-        if (n <= 0) break;  // EAGAIN — очередь пуста
+        if (n <= 0) {  // EAGAIN — очередь пуста
+            empty = true;
+            break;
+        }
         ssize_t len = n;
         for (auto* md = reinterpret_cast<fanotify_event_metadata*>(buf); FAN_EVENT_OK(md, len);
              md = FAN_EVENT_NEXT(md, len)) {
@@ -199,17 +222,13 @@ void Watcher::read_events(Group& g) {
         }
     }
 
-    // Сначала — отложенные ранее (они старше).
-    if (!deferred_.empty()) {
-        items.insert(items.begin(), std::make_move_iterator(deferred_.begin()), std::make_move_iterator(deferred_.end()));
-        deferred_.clear();
-    }
     const bool any = apply(items);
     if (overflowed) {
         ++stats.overflows;
         emit overflow(QByteArray(reinterpret_cast<const char*>(g.uuid.data()), 16));
     }
     if (any) emit changed();
+    return empty;
 }
 
 }  // namespace bx

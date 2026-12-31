@@ -29,6 +29,7 @@ public:
     bool watch_fs(const FsUuid& uuid, const std::string& device, std::string& err);
     bool watching(const FsUuid& uuid) const;
     void drain();  // немедленно обработать все события в очередях
+    bool has_deferred(const Volume* v) const;  // есть события тома, ещё не попавшие в индекс
 
     struct Stats {
         uint64_t events = 0, applied = 0, unknown = 0, overflows = 0;
@@ -51,7 +52,9 @@ private:
         int top = -1;
         QSocketNotifier* sn = nullptr;
     };
-    void read_events(Group& g);
+    // Прочитать и применить не больше max_reads порций; true — очередь опустела.
+    bool read_events(Group& g, int max_reads);
+    void apply_deferred();
     // Применить события; занятые тома (идёт догон/скан) — отложить. true — индекс изменился.
     bool apply(std::vector<Item>& items);
 

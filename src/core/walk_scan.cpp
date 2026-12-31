@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -59,7 +60,12 @@ bool walk_scan(const std::string& root, const WalkOptions& opt, Index& out, Walk
                 ++active;
             }
 
-            const int fd = open(task.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            int fd = open(task.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            struct stat self {};  // тот ли это каталог (путь могли подменить ссылкой)
+            if (fd >= 0 && (fstat(fd, &self) < 0 || self.st_ino != task.ino)) {
+                close(fd);
+                fd = -1;
+            }
             if (fd < 0) {
                 ++s.errors;
             } else {
@@ -67,6 +73,7 @@ bool walk_scan(const std::string& root, const WalkOptions& opt, Index& out, Walk
                 const std::string prefix = task.path.back() == '/' ? task.path : task.path + '/';
                 const bool ok = list_dir(fd, [&](const char* nm, uint64_t d_ino, unsigned char type) {
                     Attrs a;
+                    std::string acl;
                     a.ino = d_ino;
                     a.dir = type == DT_DIR;
                     if (opt.stat || a.dir || type == DT_UNKNOWN) {
@@ -86,15 +93,18 @@ bool walk_scan(const std::string& root, const WalkOptions& opt, Index& out, Walk
                                 return;
                             }
                             a = fs.a;
+                            acl = std::move(fs.acl);
                         } else {
                             ++s.errors;
                             return;
                         }
                     }
-                    if (a.dir)
+                    if (a.dir) {
                         fresh.push_back({prefix + nm, a.ino});
-                    else
+                        if (!acl.empty()) b.add_acl(a.ino, acl);
+                    } else {
                         ++s.files;
+                    }
                     b.add(task.ino, nm, a);
                 });
                 if (!ok) ++s.errors;
@@ -118,6 +128,7 @@ bool walk_scan(const std::string& root, const WalkOptions& opt, Index& out, Walk
 
     IndexBuilder all = std::move(builders[0]);
     for (int t = 1; t < nthreads; ++t) all.append(std::move(builders[t]));
+    if (!rs.acl.empty()) all.add_acl(rs.a.ino, rs.acl);
     all.finish(out, root, rs.a);
 
     st = WalkStats{};

@@ -19,8 +19,10 @@
 
 #include <algorithm>
 #include <fstream>
+#include <map>
 #include <random>
 #include <set>
+#include <tuple>
 
 using namespace bx;
 
@@ -93,12 +95,13 @@ private slots:
         std::string err;
         auto re = Regex::compile("^cmake.*\\.txt$", false, err);
         QVERIFY2(re, err.c_str());
-        QVERIFY(re->match("CMakeLists.txt"));
-        QVERIFY(!re->match("CMakeLists.txt.bak"));
+        using R = Regex::Result;
+        QVERIFY(re->match("CMakeLists.txt") == R::Yes);
+        QVERIFY(re->match("CMakeLists.txt.bak") == R::No);
         auto ru = Regex::compile("отчёт", false, err);
-        QVERIFY(ru->match("ОТЧЁТ.pdf"));
+        QVERIFY(ru->match("ОТЧЁТ.pdf") == R::Yes);
         auto cs = Regex::compile("ABC", true, err);
-        QVERIFY(!cs->match("abc"));
+        QVERIFY(cs->match("abc") == R::No);
         QVERIFY(!Regex::compile("(", false, err));
         QVERIFY(!err.empty());
     }
@@ -308,11 +311,11 @@ private slots:
 
         // итоги: размер только файлов
         std::vector<const Index*> by_vol{&ix};
-        const Totals t = sum_results(all, by_vol, 0, all.size());
+        const Totals t = sum_results(all, by_vol, {{0, all.size()}});
         QCOMPARE(t.bytes, uint64_t(60));
         QCOMPARE(t.files, uint64_t(3));
         QCOMPARE(t.dirs, uint64_t(1));
-        QCOMPARE(sum_results(all, by_vol, 1, 2).files + sum_results(all, by_vol, 1, 2).dirs, uint64_t(1));
+        QCOMPARE(sum_results(all, by_vol, {{1, 2}}).files + sum_results(all, by_vol, {{1, 2}}).dirs, uint64_t(1));
 
         // фильтры по владельцу и дате создания
         const std::string me = std::to_string(getuid());
@@ -442,6 +445,251 @@ private slots:
         StoredMeta wrong = meta;
         wrong.subvol = 1;
         QVERIFY(!load_index(file, loaded, got, wrong, err));
+    }
+
+    void directory_chmod_is_applied() {
+        // fanotify сообщает о chmod каталога именем "." — права должны попасть в индекс.
+        QTemporaryDir tmp;
+        const std::string R = tmp.path().toStdString();
+        mkdir((R + "/d").c_str(), 0755);
+        touch(R + "/d/secret.txt");
+        Index ix;
+        WalkStats ws;
+        std::string err;
+        QVERIFY(walk_scan(R, {}, ix, ws, err));
+        ix.entries[0].mode = 040755;  // сам QTemporaryDir закрыт (0700)
+        const Access other{getuid() + 1, {getgid() + 1}};
+        const Query q = parse_query("secret", {});
+        QCOMPARE(int(run_search(q, {{&ix, 0}}, &other, nullptr, nullptr).size()), 1);
+        chmod((R + "/d").c_str(), 0700);
+        const int fd = open((R + "/d").c_str(), O_PATH | O_DIRECTORY);  // как в наблюдателе
+        Reconciler rec(ix, dev_of(R));
+        rec.reconcile_name(ix.lookup(R + "/d"), fd, ".");
+        close(fd);
+        QCOMPARE(ix.entries[ix.lookup(R + "/d")].mode & 07777, 0700);
+        QCOMPARE(int(run_search(q, {{&ix, 0}}, &other, nullptr, nullptr).size()), 0);
+        const uint32_t f = ix.lookup(R + "/d/secret.txt");
+        QVERIFY(!other.visible(ix, f));
+        QVERIFY((Access{getuid(), {}}).visible(ix, f));
+    }
+
+    void acl() {
+        // u::rwx u:1500:r-x u:1501:--- g::--- g:2500:r-x m::r-x o::---   (mode при этом 0750)
+        auto entry = [](std::string& s, uint16_t tag, uint16_t perm, uint32_t id) {
+            s.append(reinterpret_cast<const char*>(&tag), 2);
+            s.append(reinterpret_cast<const char*>(&perm), 2);
+            s.append(reinterpret_cast<const char*>(&id), 4);
+        };
+        auto make = [&](uint16_t mask, uint16_t other) {
+            std::string a("\x02\0\0\0", 4);
+            entry(a, 0x01, 7, UINT32_MAX);
+            entry(a, 0x02, 5, 1500);
+            entry(a, 0x02, 0, 1501);
+            entry(a, 0x04, 0, UINT32_MAX);
+            entry(a, 0x08, 5, 2500);
+            entry(a, 0x10, mask, UINT32_MAX);
+            entry(a, 0x20, other, UINT32_MAX);
+            return a;
+        };
+        const std::string a = make(5, 5);
+        auto can = [&](uint32_t uid, std::vector<uint32_t> g, const std::string& x) {
+            return Access{uid, std::move(g)}.allowed(040755, 1000, 2000, x, 4);
+        };
+        QVERIFY(can(1000, {2000}, a));    // владелец
+        QVERIFY(can(1500, {}, a));        // именованный пользователь
+        QVERIFY(!can(1501, {2500}, a));   // явный запрет важнее группы
+        QVERIFY(!can(3000, {2000}, a));   // группа-владелец закрыта, хотя mode (маска) её «разрешает»
+        QVERIFY(can(3000, {2500}, a));
+        QVERIFY(can(3000, {2000, 2500}, a));
+        QVERIFY(can(3000, {9}, a));       // остальные
+        QVERIFY(!can(1500, {}, make(1, 0)));  // маска отнимает r
+        QVERIFY(!can(3000, {9}, make(5, 0)));
+        QVERIFY(!can(3000, {9}, std::string("мусор")));
+
+        // Сохраняется вместе с индексом и переживает сжатие.
+        Index ix;
+        ix.reset("/r", dir_attrs(256));
+        const uint32_t d = ix.add(0, "d", dir_attrs(300, 040750, 1000));
+        ix.add(d, "x.txt", file_attrs(301));
+        ix.set_acl(300, make(5, 0));
+        ix.remove_subtree(ix.add(0, "gone", file_attrs(302)));
+        ix.compact();
+        QTemporaryDir tmp;
+        const std::string file = tmp.path().toStdString() + "/i";
+        std::string err;
+        StoredMeta m;
+        QVERIFY(save_index(file, ix, m, err));
+        Index l;
+        QVERIFY2(load_index(file, l, m, m, err), err.c_str());
+        auto found = [&](const Access& acc) {
+            return int(run_search(parse_query("x.txt", {}), {{&l, 0}}, &acc, nullptr, nullptr).size());
+        };
+        QCOMPARE(found({1500, {}}), 1);
+        QCOMPARE(found({3000, {0}}), 0);
+        QCOMPARE(l.dir_acl.size(), size_t(1));
+        l.set_acl(300, {});
+        QCOMPARE(found({1500, {}}), 0);
+        QVERIFY(l.dir_acl.empty());
+    }
+
+    void deep_tree_does_not_crash() {
+        Index ix;
+        ix.reset("/r", dir_attrs(256));
+        uint32_t p = 0;
+        for (int i = 0; i < 400000; ++i) p = ix.add(p, "d", dir_attrs(1000 + i));
+        const uint32_t leaf = ix.add(p, "uniqueleaf", file_attrs(5));
+        const Access user{1000, {1000}};
+        QCOMPARE(int(run_search(parse_query("uniqueleaf", {}), {{&ix, 0}}, &user, nullptr, nullptr).size()), 1);
+        QVERIFY(ix.path(leaf).empty());       // путь непредставим — не выдавать за другой
+        QVERIFY(!user.visible(ix, leaf));
+        ix.remove_subtree(ix.find_child(0, "d"));
+        QCOMPARE(ix.live, uint64_t(1));
+    }
+
+    void swapped_directory_is_not_indexed() {
+        // Папку подменили ссылкой на чужую с такой же подпапкой: её содержимое не должно попасть в индекс.
+        QTemporaryDir tmp;
+        const std::string R = tmp.path().toStdString();
+        for (const char* d : {"/mine", "/mine/sub", "/victim", "/victim/sub"}) mkdir((R + d).c_str(), 0755);
+        Index ix;
+        WalkStats ws;
+        std::string err;
+        QVERIFY(walk_scan(R, {}, ix, ws, err));
+        const uint32_t sub = ix.lookup(R + "/mine/sub");
+        touch(R + "/victim/sub/private.txt");
+        QVERIFY(rename((R + "/mine").c_str(), (R + "/old").c_str()) == 0);
+        QVERIFY(symlink((R + "/victim").c_str(), (R + "/mine").c_str()) == 0);
+        const int root = open(R.c_str(), O_RDONLY | O_DIRECTORY);
+        for (int fd : {-1, root}) {
+            Reconciler rec(ix, dev_of(R), nullptr, fd);
+            QCOMPARE(rec.open_dir(sub), -1);
+            rec.rescan_dirs({sub});
+            QCOMPARE(ix.entries[sub].first_child, kNone);
+        }
+        Reconciler rec(ix, dev_of(R), nullptr, root);
+        const int ok = rec.open_dir(ix.lookup(R + "/victim/sub"));
+        QVERIFY(ok >= 0);
+        close(ok);
+        const int self = rec.open_dir(0);
+        QVERIFY(self >= 0);
+        close(self);
+        close(root);
+    }
+
+    void reaches_checks_every_ancestor() {
+        QTemporaryDir tmp;
+        const std::string R = tmp.path().toStdString();
+        mkdir((R + "/vol").c_str(), 0755);
+        const Access me{uint32_t(getuid()), {uint32_t(getgid())}}, other{uint32_t(getuid()) + 1, {}};
+        QVERIFY(me.reaches(R + "/vol"));
+        QVERIFY(!other.reaches(R + "/vol"));  // QTemporaryDir — 0700
+        QVERIFY(other.reaches("/"));
+        QVERIFY(!me.reaches(R + "/nope/vol"));
+        QVERIFY((Access{0, {}}).reaches(R + "/nope/vol"));
+    }
+
+    void runaway_regex_is_bounded() {
+        Index ix;
+        ix.reset("/r", dir_attrs(256));
+        for (int i = 0; i < 20000; ++i) ix.add(0, "some_rather_long_file_name_" + std::to_string(i) + ".dat", file_attrs(1000 + i));
+        QueryOptions o;
+        o.regex = true;
+        SearchStats st;
+        const Query bad = parse_query("(.|.)*(.|.)*\\d\\d\\d$", o);
+        run_search(bad, {{&ix, 0}}, nullptr, nullptr, &st, 0.3);
+        QVERIFY(st.timed_out || st.too_complex > 0);
+        QVERIFY2(st.ms < 1500, qPrintable(QString::number(st.ms)));
+        QVERIFY(!parse_query(std::string(kMaxQueryBytes + 1, 'a'), {}).ok());
+        std::string many;
+        for (size_t i = 0; i <= kMaxTerms; ++i) many += "a ";
+        QVERIFY(!parse_query(many, {}).ok());
+    }
+
+    void big_directory_lookup() {
+        Index ix;
+        ix.reset("/r", dir_attrs(256));
+        std::mt19937 rng(7);
+        std::map<std::string, uint32_t> want;
+        const uint32_t other = ix.add(0, "other", dir_attrs(300));
+        const uint32_t big = ix.add(0, "big", dir_attrs(301));
+        for (int i = 0; i < 30000; ++i) {
+            const std::string n = "f" + std::to_string(rng() % 3000);
+            const uint32_t c = ix.find_child_indexed(big, n);
+            const auto it = want.find(n);
+            QCOMPARE(c, it == want.end() ? kNone : it->second);
+            if (c == kNone) {
+                want[n] = ix.add(big, n, file_attrs(1000 + i));
+            } else if (rng() % 3 == 0) {
+                ix.move(c, other, "m" + std::to_string(i));
+                want.erase(n);
+            } else if (rng() % 3 == 0) {
+                const std::string nn = n + "_r";
+                if (want.count(nn)) continue;
+                ix.move(c, big, nn);
+                want.erase(n);
+                want[nn] = c;
+            } else {
+                ix.remove_subtree(c);
+                want.erase(n);
+            }
+        }
+        std::set<uint32_t> listed, expect;
+        uint32_t prev = kNone;
+        for (uint32_t c = ix.entries[big].first_child; c != kNone; c = ix.entries[c].next_sibling) {
+            QCOMPARE(ix.entries[c].prev_sibling, prev);
+            prev = c;
+            listed.insert(c);
+        }
+        for (const auto& [n, c] : want) expect.insert(c);
+        QVERIFY(listed == expect);
+    }
+
+    void sort_orders() {
+        // Ключи сортировки сокращены до 8 байт имени — порядок обязан совпасть с полным сравнением.
+        Index ix;
+        ix.reset("/r", dir_attrs(256));
+        std::mt19937 rng(3);
+        const char* parts[] = {"a", "aa", "common_prefix_", "common_prefix_2", "отчёт", ".txt", ".pdf", "z", "", "9"};
+        std::vector<uint32_t> dirs{0};
+        for (int i = 0; i < 4000; ++i) {
+            std::string n = std::string(parts[rng() % 10]) + parts[rng() % 10] + parts[rng() % 10];
+            if (n.empty()) n = "e";
+            const bool dir = rng() % 8 == 0;
+            Attrs a = dir ? dir_attrs(1000 + i) : file_attrs(1000 + i, rng() % 5);
+            a.mtime = int64_t(rng() % 7) - 3;  // и до 1970 года
+            const uint32_t idx = ix.add(dirs[rng() % dirs.size()], n, a);
+            if (dir) dirs.push_back(idx);
+        }
+        auto key = [&](Ref r, SortKey k) -> std::tuple<int64_t, std::string, std::string, Ref> {
+            const Entry& e = ix.entries[ref_idx(r)];
+            const bool d = e.flags & kDir;
+            const std::string ln(ix.lname(ref_idx(r)));
+            std::string dir;
+            ix.append_lpath(e.parent, dir);
+            switch (k) {
+                case SortKey::Size: return {d ? 0 : int64_t(e.size), "", ln, r};
+                case SortKey::Mtime: return {e.mtime, "", ln, r};
+                case SortKey::Ext: return {d ? 0 : 1, std::string(extension_of(ln, d)), ln, r};
+                default: return {0, "", ln, r};
+            }
+        };
+        const std::vector<SearchVolume> vols{{&ix, 0}};
+        const auto all = run_search(parse_query("", {}), vols, nullptr, nullptr, nullptr);
+        for (SortKey k : {SortKey::Name, SortKey::Size, SortKey::Mtime, SortKey::Ext})
+            for (bool desc : {false, true}) {
+                auto got = all, want = all;
+                sort_results(got, vols, k, desc);
+                std::sort(want.begin(), want.end(), [&](Ref a, Ref b) { return desc ? key(b, k) < key(a, k) : key(a, k) < key(b, k); });
+                QVERIFY(got == want);
+            }
+        auto byPath = all;
+        sort_results(byPath, vols, SortKey::Path, false);
+        auto lp = [&](Ref r) {
+            std::string p;
+            ix.append_lpath(ix.entries[ref_idx(r)].parent, p);
+            return p;
+        };
+        for (size_t i = 1; i < byPath.size(); ++i) QVERIFY(lp(byPath[i - 1]) <= lp(byPath[i]));
     }
 };
 

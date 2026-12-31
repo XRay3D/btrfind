@@ -1,5 +1,7 @@
 #include "renamedialog.h"
 
+#include "display.h"
+
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -151,7 +153,10 @@ bool rename_single(QWidget* parent, const QString& path, bool is_dir, RenameResu
     QDialog d(parent);
     d.setWindowTitle(is_dir ? QObject::tr("Переименовать папку") : QObject::tr("Переименовать файл"));
     auto* lay = new QVBoxLayout(&d);
-    lay->addWidget(new QLabel(QObject::tr("Новое имя для «%1»:").arg(old), &d));
+    auto* title = new QLabel(QObject::tr("Новое имя для «%1»:").arg(printable(old)), &d);
+    title->setTextFormat(Qt::PlainText);
+    title->setWordWrap(true);
+    lay->addWidget(title);
     auto* edit = new QLineEdit(old, &d);
     lay->addWidget(edit);
     auto* status = new QLabel(&d);
@@ -166,7 +171,7 @@ bool rename_single(QWidget* parent, const QString& path, bool is_dir, RenameResu
     auto check = [&] {
         const auto plan = plan_single(path, edit->text());
         const PlanItem& it = plan[0];
-        status->setText(it.is_error() ? u"<span style='color:#d33'>%1</span>"_s.arg(status_text(it))
+        status->setText(it.is_error() ? u"<span style='color:#d33'>%1</span>"_s.arg(rich_text(status_text(it)))
                                       : QString());
         ok->setEnabled(it.status == RenameStatus::Rename);
     };

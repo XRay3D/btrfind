@@ -178,6 +178,11 @@ bool parse_date_filter(std::string_view v, time_t now, int64_t& tmin, int64_t& t
 
 Query parse_query(std::string_view text, const QueryOptions& opts, time_t now) {
     Query q;
+    if (text.size() > kMaxQueryBytes) {
+        q.error = "слишком длинный запрос";
+        return q;
+    }
+    size_t terms = 0;
     auto make_text_term = [&](const std::string& raw, bool neg, bool force_path) {
         Term t;
         t.negate = neg;
@@ -190,6 +195,7 @@ Query parse_query(std::string_view text, const QueryOptions& opts, time_t now) {
     };
     auto make_regex = [&](std::string_view pat, bool neg, bool path) -> Term {
         Term t;
+        q.has_regex = true;
         t.kind = Term::Regex;
         t.negate = neg;
         t.path = path;
@@ -216,6 +222,10 @@ Query parse_query(std::string_view text, const QueryOptions& opts, time_t now) {
     };
 
     for (const Tok& tok : tokenize(text)) {
+        if (++terms > kMaxTerms) {
+            q.error = "слишком много условий в запросе";
+            return q;
+        }
         if (tok.or_op) {
             pending_or = true;
             continue;

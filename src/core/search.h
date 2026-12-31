@@ -1,11 +1,13 @@
 #pragma once
 // Поиск по индексам томов: параллельный проход (OpenMP), фильтр прав доступа, сортировка.
 
+#include "access.h"
 #include "index.h"
 #include "query.h"
 
 #include <atomic>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace bx {
@@ -20,22 +22,29 @@ struct SearchVolume {
     uint32_t vol;
 };
 
-// Права пользователя, от имени которого ищем. uid 0 видит всё.
-struct Access {
-    uint32_t uid = 0;
-    std::vector<uint32_t> gids;
-    bool allowed(const Entry& e, unsigned bit /*4 = r, 1 = x*/) const;
+// Суммарный размер файлов и число файлов/папок.
+struct Totals {
+    uint64_t bytes = 0, files = 0, dirs = 0;
+    Totals& operator+=(const Totals& o) {
+        bytes += o.bytes;
+        files += o.files;
+        dirs += o.dirs;
+        return *this;
+    }
 };
 
 struct SearchStats {
     double ms = 0;
     uint64_t candidates = 0;
     bool used_pool_scan = false;
+    Totals totals;             // по всем найденным
+    bool timed_out = false;    // прерван по max_sec, результат неполный
+    uint64_t too_complex = 0;  // имён, пропущенных из-за лимита регулярного выражения
 };
 
-// access == nullptr — без проверки прав. Отмена через cancel (может быть nullptr).
+// access == nullptr — без проверки прав. Отмена через cancel (может быть nullptr); max_sec > 0 — лимит времени.
 std::vector<Ref> run_search(const Query& q, const std::vector<SearchVolume>& vols, const Access* access,
-                            const std::atomic<bool>* cancel, SearchStats* stats);
+                            const std::atomic<bool>* cancel, SearchStats* stats, double max_sec = 0);
 
 enum class SortKey { Name, Path, Size, Mtime, Btime, Ext, Owner, Group, Mode };
 SortKey sort_key_from(std::string_view s);  // "name", "path", "size", "mtime", "btime", "ext", "owner", "group", "mode"
@@ -43,11 +52,10 @@ SortKey sort_key_from(std::string_view s);  // "name", "path", "size", "mtime", 
 std::string_view extension_of(std::string_view lname, bool dir);
 void sort_results(std::vector<Ref>& refs, const std::vector<SearchVolume>& vols, SortKey key, bool desc);
 
-// Суммарный размер файлов и число файлов/папок для refs[from, to).
-struct Totals {
-    uint64_t bytes = 0, files = 0, dirs = 0;
-};
-Totals sum_results(const std::vector<Ref>& refs, const std::vector<const Index*>& by_vol, size_t from, size_t to);
+// Итоги по диапазонам refs[from, to): удалённые и ставшие недоступными (access) записи не учитываются.
+using Ranges = std::vector<std::pair<size_t, size_t>>;
+Totals sum_results(const std::vector<Ref>& refs, const std::vector<const Index*>& by_vol, const Ranges& ranges,
+                   const Access* access = nullptr);
 
 int search_threads();
 

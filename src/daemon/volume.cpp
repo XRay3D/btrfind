@@ -10,7 +10,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
-#include <mutex>
+#include <thread>
+#include <utility>
 
 namespace bx {
 namespace {
@@ -44,6 +45,53 @@ Volume::~Volume() {
     if (fd >= 0) close(fd);
 }
 
+Volume::ReadLock Volume::read_lock(std::chrono::milliseconds wait) const {
+    using Clock = std::chrono::steady_clock;
+    const auto until = Clock::now() + wait;
+    while (writers_waiting_.load(std::memory_order_relaxed) > 0 && Clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return ReadLock(mu_, until);
+}
+
+Volume::WriteLock Volume::write_lock() {
+    ++writers_waiting_;
+    WriteLock lk(mu_);
+    --writers_waiting_;
+    return lk;
+}
+
+Volume::WriteLock Volume::write_lock(std::chrono::milliseconds wait) {
+    ++writers_waiting_;
+    WriteLock lk(mu_, wait);
+    --writers_waiting_;
+    return lk;
+}
+
+bool Volume::set_state(VolState s) {
+    VolState cur = state.load();
+    while (cur != VolState::Removed)
+        if (state.compare_exchange_weak(cur, s)) return true;
+    return false;
+}
+
+void Volume::replace_index(Index&& nx) {
+    {
+        const auto lk = write_lock();
+        nx.epoch = index.epoch + 1;
+        nx.version += index.version;  // номер версии только растёт
+        std::swap(index, nx);
+    }
+    // старый индекс освобождается в nx уже без блокировки
+    const Index old = std::move(nx);
+}
+
+void Volume::drop() { replace_index(Index{}); }
+
+bool Volume::has_index() const {
+    const ReadLock lk(mu_);
+    return !index.entries.empty();
+}
+
 std::string Volume::state_file(const std::string& dir) const {
     return dir + "/" + uuid_str(uuid) + "-" + std::to_string(subvol) + ".idx";
 }
@@ -52,6 +100,14 @@ uint64_t Volume::current_generation() const {
     SubvolInfo si;
     std::string err;
     return get_subvol_info(fd, si, err) ? si.generation : 0;
+}
+
+// Номер транзакции, все изменения до которой включительно уже видны в дереве.
+uint64_t Volume::settled_generation() const {
+    if (privileged)
+        if (const uint64_t t = commit_transaction(fd)) return t;
+    const uint64_t g = current_generation();
+    return g ? g - 1 : 0;  // текущая транзакция ещё может пополниться
 }
 
 bool Volume::load(const std::string& dir, std::string& log) {
@@ -69,21 +125,18 @@ bool Volume::load(const std::string& dir, std::string& log) {
         nx.root_path = path;
         nx.lroot_path = fold_case(path == "/" ? std::string() : path);
     }
-    {
-        std::unique_lock lk(mu);
-        nx.epoch = index.epoch + 1;
-        index = std::move(nx);
-        saved_version = index.version;
-    }
+    const uint64_t live = nx.live;
+    replace_index(std::move(nx));
+    saved_version = index.version;
     generation = meta.generation;
-    log = fmt("загружен индекс: %llu записей за %.2f с, generation %llu", (unsigned long long)index.live,
+    log = fmt("загружен индекс: %llu записей за %.2f с, generation %llu", (unsigned long long)live,
               now_sec() - t0, (unsigned long long)meta.generation);
     return true;
 }
 
 bool Volume::full_scan(std::string& log) {
     const double t0 = now_sec();
-    const uint64_t g0 = current_generation();
+    const uint64_t g0 = settled_generation();
     Index nx;
     std::string err;
     TreeScanStats st;
@@ -101,13 +154,11 @@ bool Volume::full_scan(std::string& log) {
             return false;
         }
     }
-    {
-        std::unique_lock lk(mu);
-        nx.epoch = index.epoch + 1;
-        index = std::move(nx);
-    }
+    const uint64_t live = nx.live;
+    replace_index(std::move(nx));
+    saved_version = kNeverSaved;
     generation = g0;
-    log = fmt("полный скан (%s): %llu записей за %.2f с", method, (unsigned long long)index.live, now_sec() - t0);
+    log = fmt("полный скан (%s): %llu записей за %.2f с", method, (unsigned long long)live, now_sec() - t0);
     if (privileged) {  // изменения, случившиеся во время скана
         std::string clog;
         catch_up(clog);
@@ -119,7 +170,7 @@ bool Volume::full_scan(std::string& log) {
 bool Volume::catch_up(std::string& log) {
     if (!privileged) return full_scan(log);
     const double t0 = now_sec();
-    const uint64_t g0 = current_generation();
+    const uint64_t g0 = settled_generation();
     const uint64_t since = generation;
     ChangeSet cs;
     std::string err;
@@ -133,8 +184,8 @@ bool Volume::catch_up(std::string& log) {
     }
     Reconciler::Stats rs;
     {
-        std::unique_lock lk(mu);
-        Reconciler rec(index, dev, stop);
+        const auto lk = write_lock();
+        Reconciler rec(index, dev, stop, fd);
         rec.apply_changes(fd, cs);
         rs = rec.stats;
         if (rec.stopped()) {  // демон останавливается — generation не продвигаем, догон повторится при запуске
@@ -150,29 +201,28 @@ bool Volume::catch_up(std::string& log) {
     return true;
 }
 
-bool Volume::save(const std::string& dir, uint64_t gen, bool& compacted, std::string& log) {
+bool Volume::compact() {
+    const auto lk = write_lock();
+    if (!index.needs_compaction()) return false;
+    index.compact();
+    return true;
+}
+
+bool Volume::save(const std::string& dir, uint64_t gen, std::string& log) {
     const double t0 = now_sec();
-    compacted = false;
-    {
-        std::unique_lock lk(mu);
-        if (index.needs_compaction()) {
-            index.compact();
-            compacted = true;
-        }
-    }
     StoredMeta meta;
     meta.uuid = uuid;
     meta.subvol = subvol;
     meta.generation = gen;
     std::string err;
-    std::shared_lock lk(mu);
+    const ReadLock lk(mu_);
     if (!save_index(state_file(dir), index, meta, err)) {
         log = "сохранение не удалось: " + err;
         return false;
     }
     saved_version = index.version;
-    log = fmt("сохранено: %llu записей, generation %llu, %.2f с%s", (unsigned long long)index.live,
-              (unsigned long long)gen, now_sec() - t0, compacted ? " (после сжатия)" : "");
+    log = fmt("сохранено: %llu записей, generation %llu, %.2f с", (unsigned long long)index.live,
+              (unsigned long long)gen, now_sec() - t0);
     return true;
 }
 

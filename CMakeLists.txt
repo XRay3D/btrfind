@@ -50,6 +50,7 @@ add_library(btrfind_core STATIC
     src/core/matcher.cpp
     src/core/query.cpp
     src/core/search.cpp
+    src/core/access.cpp
     src/core/protocol.cpp
     src/core/rename.cpp
     src/core/remove.cpp
@@ -95,6 +96,7 @@ if(BTRFIND_BUILD_GUI)
         src/gui/client.cpp
         src/gui/cli.cpp
         src/gui/resultmodel.cpp
+        src/gui/display.cpp
         src/gui/mainwindow.cpp
         src/gui/icons.cpp
         src/gui/renamedialog.cpp
@@ -107,7 +109,7 @@ if(BTRFIND_BUILD_GUI)
     target_link_libraries(btrfind PRIVATE btrfind_core Qt6::Network Qt6::Widgets Qt6::DBus)
     target_compile_definitions(btrfind PRIVATE BTRFIND_VERSION="${PROJECT_VERSION}")
     if(KF6KIO_FOUND)
-        target_link_libraries(btrfind PRIVATE KF6::KIOGui KF6::KIOCore KF6::KIOWidgets)
+        target_link_libraries(btrfind PRIVATE KF6::KIOGui KF6::KIOCore KF6::KIOWidgets KF6::CoreAddons KF6::ConfigCore)
         target_compile_definitions(btrfind PRIVATE BTRFIND_HAVE_KIO)
     endif()
     install(TARGETS btrfind RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
