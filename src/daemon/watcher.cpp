@@ -182,16 +182,19 @@ bool Watcher::read_events(Group& g, int max_reads) {
             empty = true;
             break;
         }
-        ssize_t len = n;
-        for (auto* md = reinterpret_cast<fanotify_event_metadata*>(buf); FAN_EVENT_OK(md, len);
-             md = FAN_EVENT_NEXT(md, len)) {
+        // Ядро выравнивает события по 4 байта, а в заголовке есть 64-битное поле — читать его только копией.
+        for (const char *at = buf, *stop = buf + n; size_t(stop - at) >= sizeof(fanotify_event_metadata);) {
+            fanotify_event_metadata md;
+            std::memcpy(&md, at, sizeof md);
+            if (md.event_len < sizeof md || md.event_len > size_t(stop - at)) break;
+            const char* p = at + md.metadata_len;
+            const char* end = at + md.event_len;
+            at = end;
             ++stats.events;
-            if (md->mask & FAN_Q_OVERFLOW) {
+            if (md.mask & FAN_Q_OVERFLOW) {
                 overflowed = true;
                 continue;
             }
-            const char* p = reinterpret_cast<const char*>(md) + md->metadata_len;
-            const char* end = reinterpret_cast<const char*>(md) + md->event_len;
             std::vector<Item> ev;  // для RENAME: сначала новое имя, потом старое
             while (p + sizeof(fanotify_event_info_header) <= end) {
                 const auto* ih = reinterpret_cast<const fanotify_event_info_header*>(p);

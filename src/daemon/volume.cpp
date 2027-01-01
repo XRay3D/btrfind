@@ -137,6 +137,9 @@ bool Volume::load(const std::string& dir, std::string& log) {
 bool Volume::full_scan(std::string& log) {
     const double t0 = now_sec();
     const uint64_t g0 = settled_generation();
+    // Размер только что записанного файла попадает в дерево лишь вместе с данными, и события об этом нет:
+    // без сброса в индексе навсегда остался бы 0. Сброшенное позже g0 перепроверит догон после скана.
+    if (privileged) syncfs(fd);
     Index nx;
     std::string err;
     TreeScanStats st;

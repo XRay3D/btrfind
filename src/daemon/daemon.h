@@ -81,7 +81,7 @@ private:
     QSocketNotifier* mounts_sn_ = nullptr;
     int mounts_fd_ = -1;
     std::vector<MountInfo> mounts_;
-    std::vector<Slot> slots_;         // по Volume::id
+    std::deque<Slot> slots_;          // по Volume::id; deque: ссылки не портятся при добавлении тома
     std::set<FsUuid> watch_failed_;   // ФС, где fanotify недоступен
     std::atomic<bool> stopping_{false};
 };
