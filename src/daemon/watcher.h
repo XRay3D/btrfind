@@ -26,7 +26,12 @@ public:
     explicit Watcher(Resolver r, QObject* parent = nullptr);
     ~Watcher() override;
 
-    bool watch_fs(const FsUuid& uuid, const std::string& device, std::string& err);
+    // immediate — события обрабатываются сразу, иначе с небольшой задержкой: пока демон разбирает их,
+    // корень тома открыт, и «cp файл /флешка && umount /флешка» получил бы «устройство занято».
+    bool watch_fs(const FsUuid& uuid, const std::string& device, bool immediate, std::string& err);
+    void unwatch(const FsUuid& uuid);
+    // ФС, метка которых исчезла: её размонтировали (и, возможно, уже смонтировали заново).
+    std::vector<FsUuid> lost() const;
     bool watching(const FsUuid& uuid) const;
     void drain();  // немедленно обработать все события в очередях
     bool has_deferred(const Volume* v) const;  // есть события тома, ещё не попавшие в индекс
@@ -38,6 +43,7 @@ public:
 signals:
     void changed();
     void overflow(QByteArray uuid);
+    void unreachable();  // корень тома не открылся — похоже, его отмонтировали
 
 private:
     struct Item {
@@ -49,7 +55,6 @@ private:
     struct Group {
         FsUuid uuid{};
         int fan = -1;
-        int top = -1;
         QSocketNotifier* sn = nullptr;
     };
     // Прочитать и применить не больше max_reads порций; true — очередь опустела.

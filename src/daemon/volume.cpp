@@ -5,6 +5,7 @@
 #include "storage.h"
 #include "walk_scan.h"
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -38,11 +39,19 @@ const char* state_name(VolState s) {
     return "?";
 }
 
-Volume::Volume(uint32_t id_, std::string path_, FsUuid uuid_, uint64_t subvol_, std::string device_, DevId dev_, int fd_)
-    : id(id_), path(std::move(path_)), uuid(uuid_), subvol(subvol_), device(std::move(device_)), dev(dev_), fd(fd_) {}
+Volume::Volume(uint32_t id_, std::string path_, FsUuid uuid_, uint64_t subvol_, std::string device_, DevId dev_)
+    : id(id_), path(std::move(path_)), uuid(uuid_), subvol(subvol_), device(std::move(device_)), dev(dev_) {}
 
-Volume::~Volume() {
-    if (fd >= 0) close(fd);
+UniqueFd Volume::open_root() const {
+    UniqueFd fd(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    FsStat st;
+    FsUuid u{};
+    std::string err;
+    // Номер устройства после размонтирования может достаться другому подтому — сверяем и ФС.
+    if (!fd || !stat_at(fd.get(), ".", st) || !st.exists || st.dev != dev || st.a.ino != BTRFS_FIRST_FREE_OBJECTID ||
+        !fs_uuid(fd.get(), u, err) || u != uuid)
+        return UniqueFd();
+    return fd;
 }
 
 Volume::ReadLock Volume::read_lock(std::chrono::milliseconds wait) const {
@@ -99,14 +108,17 @@ std::string Volume::state_file(const std::string& dir) const {
 uint64_t Volume::current_generation() const {
     SubvolInfo si;
     std::string err;
-    return get_subvol_info(fd, si, err) ? si.generation : 0;
+    const UniqueFd root = open_root();
+    return root && get_subvol_info(root.get(), si, err) ? si.generation : 0;
 }
 
 // Номер транзакции, все изменения до которой включительно уже видны в дереве.
-uint64_t Volume::settled_generation() const {
+uint64_t Volume::settled_generation(int fd) const {
     if (privileged)
         if (const uint64_t t = commit_transaction(fd)) return t;
-    const uint64_t g = current_generation();
+    SubvolInfo si;
+    std::string err;
+    const uint64_t g = get_subvol_info(fd, si, err) ? si.generation : 0;
     return g ? g - 1 : 0;  // текущая транзакция ещё может пополниться
 }
 
@@ -136,15 +148,20 @@ bool Volume::load(const std::string& dir, std::string& log) {
 
 bool Volume::full_scan(std::string& log) {
     const double t0 = now_sec();
-    const uint64_t g0 = settled_generation();
+    const UniqueFd root = open_root();
+    if (!root) {
+        log = "том недоступен";
+        return false;
+    }
+    const uint64_t g0 = settled_generation(root.get());
     // Размер только что записанного файла попадает в дерево лишь вместе с данными, и события об этом нет:
     // без сброса в индексе навсегда остался бы 0. Сброшенное позже g0 перепроверит догон после скана.
-    if (privileged) syncfs(fd);
+    if (privileged) syncfs(root.get());
     Index nx;
     std::string err;
     TreeScanStats st;
     const char* method = "ioctl";
-    if (scan_subvolume(fd, path, 0, nx, st, err)) {
+    if (scan_subvolume(root.get(), path, 0, nx, st, err)) {
         privileged = true;
         nested = st.nested;
     } else {
@@ -173,11 +190,16 @@ bool Volume::full_scan(std::string& log) {
 bool Volume::catch_up(std::string& log) {
     if (!privileged) return full_scan(log);
     const double t0 = now_sec();
-    const uint64_t g0 = settled_generation();
+    const UniqueFd root = open_root();
+    if (!root) {
+        log = "том недоступен";
+        return false;
+    }
+    const uint64_t g0 = settled_generation(root.get());
     const uint64_t since = generation;
     ChangeSet cs;
     std::string err;
-    if (!collect_changes(fd, since, cs, err)) {
+    if (!collect_changes(root.get(), since, cs, err)) {
         if (errno == EPERM || errno == EACCES) {
             privileged = false;
             return full_scan(log);
@@ -188,8 +210,8 @@ bool Volume::catch_up(std::string& log) {
     Reconciler::Stats rs;
     {
         const auto lk = write_lock();
-        Reconciler rec(index, dev, stop, fd);
-        rec.apply_changes(fd, cs);
+        Reconciler rec(index, dev, stop, root.get());
+        rec.apply_changes(root.get(), cs);
         rs = rec.stats;
         if (rec.stopped()) {  // демон останавливается — generation не продвигаем, догон повторится при запуске
             log = "догон прерван остановкой демона";

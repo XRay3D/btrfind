@@ -4,12 +4,33 @@
 #include "index.h"
 
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 
 namespace bx {
+
+// Дескриптор, закрываемый сам.
+class UniqueFd {
+public:
+    explicit UniqueFd(int fd = -1) : fd_(fd) {}
+    UniqueFd(UniqueFd&& o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
+    UniqueFd& operator=(UniqueFd&& o) noexcept {
+        std::swap(fd_, o.fd_);
+        return *this;
+    }
+    ~UniqueFd() {
+        if (fd_ >= 0) close(fd_);
+    }
+    explicit operator bool() const { return fd_ >= 0; }
+    int get() const { return fd_; }
+
+private:
+    int fd_;
+};
 
 struct DevId {
     uint32_t major = 0, minor = 0;

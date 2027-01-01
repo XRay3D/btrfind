@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <set>
 #include <string_view>
 #include <utility>
@@ -23,6 +24,7 @@ namespace {
 
 constexpr int kBtrfsFidMin = 0x4d, kBtrfsFidMax = 0x4f;  // FILEID_BTRFS_*: objectid, root_objectid, ...
 constexpr int kReadsPerTurn = 8;         // затем — вернуться в цикл событий: запросы клиентов не ждут
+constexpr int kUnmountGraceMs = 300;
 constexpr size_t kMaxDeferred = 200000;  // больше — дешевле догнать по generation
 constexpr uint64_t kMask = FAN_CREATE | FAN_DELETE | FAN_RENAME | FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_ONDIR;
 
@@ -36,10 +38,27 @@ Watcher::Watcher(Resolver r, QObject* parent) : QObject(parent), resolve_(std::m
 }
 
 Watcher::~Watcher() {
+    for (auto& g : groups_) close(g->fan);
+}
+
+void Watcher::unwatch(const FsUuid& uuid) {
+    std::erase_if(groups_, [&](const std::unique_ptr<Group>& g) {
+        if (g->uuid != uuid) return false;
+        delete g->sn;
+        close(g->fan);
+        return true;
+    });
+}
+
+std::vector<FsUuid> Watcher::lost() const {
+    std::vector<FsUuid> r;
     for (auto& g : groups_) {
-        if (g->fan >= 0) close(g->fan);
-        if (g->top >= 0) close(g->top);
+        std::ifstream f("/proc/self/fdinfo/" + std::to_string(g->fan));
+        bool marked = !f;  // /proc недоступен — судить не о чем
+        for (std::string line; !marked && std::getline(f, line);) marked = line.starts_with("fanotify sdev:");
+        if (!marked) r.push_back(g->uuid);
     }
+    return r;
 }
 
 bool Watcher::watching(const FsUuid& uuid) const {
@@ -48,7 +67,7 @@ bool Watcher::watching(const FsUuid& uuid) const {
     return false;
 }
 
-bool Watcher::watch_fs(const FsUuid& uuid, const std::string& device, std::string& err) {
+bool Watcher::watch_fs(const FsUuid& uuid, const std::string& device, bool immediate, std::string& err) {
     if (watching(uuid)) return true;
     auto g = std::make_unique<Group>();
     g->uuid = uuid;
@@ -58,20 +77,31 @@ bool Watcher::watch_fs(const FsUuid& uuid, const std::string& device, std::strin
         err = std::string("fanotify_init: ") + strerror(errno);
         return false;
     }
-    g->top = open_btrfs_toplevel(device, err);
-    if (g->top < 0) {
+    // Метка ставится на ФС целиком и живёт, пока та смонтирована; само монтирование больше не нужно —
+    // иначе ФС оставалась бы активной и после umount.
+    const UniqueFd top(open_btrfs_toplevel(device, err));
+    if (!top) {
         close(g->fan);
         return false;
     }
-    if (fanotify_mark(g->fan, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, kMask, g->top, nullptr) < 0) {
+    if (fanotify_mark(g->fan, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, kMask, top.get(), nullptr) < 0) {
         err = std::string("fanotify_mark: ") + strerror(errno);
         close(g->fan);
-        close(g->top);
         return false;
     }
     Group* raw = g.get();
     g->sn = new QSocketNotifier(g->fan, QSocketNotifier::Read, this);
-    connect(g->sn, &QSocketNotifier::activated, this, [this, raw] { read_events(*raw, kReadsPerTurn); });
+    connect(g->sn, &QSocketNotifier::activated, this, [this, raw, immediate] {
+        if (immediate) {
+            read_events(*raw, kReadsPerTurn);
+            return;
+        }
+        raw->sn->setEnabled(false);
+        QTimer::singleShot(kUnmountGraceMs, raw->sn, [this, raw] {  // контекст — sn: удаляется вместе с группой
+            raw->sn->setEnabled(true);
+            read_events(*raw, kReadsPerTurn);
+        });
+    });
     groups_.push_back(std::move(g));
     return true;
 }
@@ -123,8 +153,15 @@ bool Watcher::apply(std::vector<Item>& items) {
             i = j;
             continue;
         }
+        const UniqueFd root = v->open_root();
+        if (!root) {
+            v->missed = true;
+            emit unreachable();
+            i = j;
+            continue;
+        }
         const uint64_t version = v->index.version;
-        Reconciler rec(v->index, v->dev, nullptr, v->fd);
+        Reconciler rec(v->index, v->dev, nullptr, root.get());
         // Сверка читает текущее состояние диска, поэтому повтор того же имени в пачке не нужен.
         std::set<std::pair<uint64_t, std::string_view>> seen;
         uint64_t open_ino = 0;
@@ -134,7 +171,7 @@ bool Watcher::apply(std::vector<Item>& items) {
             if (!seen.emplace(it.dir_ino, it.name).second) continue;
             if (dirfd < 0 || open_ino != it.dir_ino) {
                 if (dirfd >= 0) close(dirfd);
-                dirfd = open_by_handle_at(v->fd, reinterpret_cast<file_handle*>(it.handle.data()),
+                dirfd = open_by_handle_at(root.get(), reinterpret_cast<file_handle*>(it.handle.data()),
                                           O_PATH | O_DIRECTORY | O_CLOEXEC);
                 open_ino = it.dir_ino;
             }

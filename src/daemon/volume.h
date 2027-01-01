@@ -19,8 +19,7 @@ const char* state_name(VolState s);
 
 class Volume {
 public:
-    Volume(uint32_t id, std::string path, FsUuid uuid, uint64_t subvol, std::string device, DevId dev, int fd);
-    ~Volume();
+    Volume(uint32_t id, std::string path, FsUuid uuid, uint64_t subvol, std::string device, DevId dev);
     Volume(const Volume&) = delete;
     Volume& operator=(const Volume&) = delete;
 
@@ -30,7 +29,11 @@ public:
     const uint64_t subvol;
     const std::string device;
     const DevId dev;
-    const int fd;  // корень подтома
+
+    // Корень подтома открывается только на время работы: постоянно открытый каталог не дал бы
+    // размонтировать том («устройство занято»). Пусто — том отмонтирован или закрыт другим монтированием.
+    UniqueFd open_root() const;
+    std::atomic<bool> missed{false};  // изменения пропущены: корень не открылся, нужен догон
 
     Index index;  // защищён read_lock()/write_lock()
     using ReadLock = std::shared_lock<std::shared_timed_mutex>;
@@ -63,7 +66,7 @@ public:
     bool has_index() const;
 
 private:
-    uint64_t settled_generation() const;
+    uint64_t settled_generation(int fd) const;
     void replace_index(Index&& nx);
 
     mutable std::shared_timed_mutex mu_;

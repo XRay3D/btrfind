@@ -60,6 +60,9 @@ bool Daemon::start() {
     watcher_ = new Watcher([this](const FsUuid& u, uint64_t s) { return find_volume(u, s); }, this);
     server_ = new Server(*this, this);
     connect(watcher_, &Watcher::changed, server_, &Server::notify_changed);
+    connect(watcher_, &Watcher::unreachable, this, [this] {
+        if (!mounts_timer_.isActive()) mounts_timer_.start();
+    });
     connect(watcher_, &Watcher::overflow, this, [this](const QByteArray& u) {
         log(nullptr, "переполнение очереди fanotify — догон изменений");
         for (auto& v : volumes)
@@ -98,18 +101,17 @@ Volume* Daemon::find_volume(const FsUuid& uuid, uint64_t subvol) {
 }
 
 Volume* Daemon::add_volume(const std::string& path, bool from_mount) {
-    const int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return nullptr;
+    const UniqueFd root(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!root) return nullptr;
+    const int fd = root.get();
     FsStat st;
     SubvolInfo si;
     FsUuid uuid{};
     std::string err;
     if (!stat_at(fd, ".", st) || st.a.ino != BTRFS_FIRST_FREE_OBJECTID || !get_subvol_info(fd, si, err) ||
-        !fs_uuid(fd, uuid, err) || find_volume(uuid, si.treeid) || (!from_mount && si.snapshot)) {
+        !fs_uuid(fd, uuid, err) || find_volume(uuid, si.treeid) || (!from_mount && si.snapshot))
         // Вложенные снимки (Timeshift, snapper) не индексируем: каждый — полная копия системы.
-        close(fd);
         return nullptr;
-    }
     std::string device;
     size_t best = 0;
     for (const auto& m : mounts_)
@@ -120,7 +122,7 @@ Volume* Daemon::add_volume(const std::string& path, bool from_mount) {
     Volume* v;
     {
         std::unique_lock lk(volumes_mu);
-        volumes.push_back(std::make_unique<Volume>(uint32_t(volumes.size()), path, uuid, si.treeid, device, st.dev, fd));
+        volumes.push_back(std::make_unique<Volume>(uint32_t(volumes.size()), path, uuid, si.treeid, device, st.dev));
         v = volumes.back().get();
         v->stop = &stopping_;
         slots_.push_back({.from_mount = from_mount});
@@ -134,7 +136,11 @@ Volume* Daemon::add_volume(const std::string& path, bool from_mount) {
 void Daemon::watch(Volume* v) {
     if (geteuid() != 0 || watcher_->watching(v->uuid) || watch_failed_.count(v->uuid)) return;
     std::string err;
-    if (watcher_->watch_fs(v->uuid, v->device, err)) {
+    // Системную ФС на ходу не размонтируют — её события обрабатываем без задержки.
+    const UniqueFd sys(open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    FsUuid sys_uuid{};
+    const bool system = fs_uuid(sys.get(), sys_uuid, err) && sys_uuid == v->uuid;
+    if (watcher_->watch_fs(v->uuid, v->device, system, err)) {
         log(nullptr, "живые изменения: fanotify на ФС " + uuid_str(v->uuid) + " (" + v->device + ")");
     } else {
         watch_failed_.insert(v->uuid);
@@ -244,10 +250,12 @@ bool Daemon::apply_mountpoints(Volume* v) {
             m.fstype == "btrfs" && stat_at(AT_FDCWD, m.mountpoint.c_str(), st) && st.exists && st.dev == v->dev;
         found.emplace_back(m.mountpoint, same_dev ? st.a.ino : 0);
     }
+    const UniqueFd root = v->open_root();
+    if (!root) return false;
     const auto lk = v->write_lock(milliseconds(100));
     if (!lk.owns_lock()) return false;  // главный поток не должен ждать конца догона
     std::set<std::string> inside;
-    Reconciler rec(v->index, v->dev, nullptr, v->fd);
+    Reconciler rec(v->index, v->dev, nullptr, root.get());
     for (const auto& [mp, ino] : found) {
         const uint32_t idx = v->index.lookup(mp);
         // Bind-монтирование того же каталога того же подтома (systemd ProtectSystem/ReadWritePaths,
@@ -267,7 +275,10 @@ bool Daemon::apply_mountpoints(Volume* v) {
 void Daemon::add_nested(Volume* v) {
     std::vector<RootRef> refs;
     std::string err;
-    if (!root_refs(v->fd, v->subvol, refs, err)) return;
+    {
+        const UniqueFd root = v->open_root();
+        if (!root || !root_refs(root.get(), v->subvol, refs, err)) return;
+    }
     for (const auto& r : refs) {
         if (find_volume(v->uuid, r.child_id)) continue;
         std::string path;
@@ -293,12 +304,14 @@ void Daemon::maintain(bool final) {
         if (const uint64_t g = v->current_generation()) gen[v->id] = std::max(gen[v->id], g - 1);
     }
     watcher_->drain();
+    const std::vector<FsUuid> lost = watcher_->lost();  // перемонтированы — события могли пропасть
     for (auto& v : volumes) {
         const Slot& slot = slots_[v->id];
         if (v->state != VolState::Ready || (slot.busy && !final)) continue;
         // Часть событий ещё не применена или пропущена — их покроет догон с прежнего номера.
-        const uint64_t g =
-            slot.busy || slot.catch_up_again || watcher_->has_deferred(v.get()) ? v->generation.load() : gen[v->id];
+        const bool behind = slot.busy || slot.catch_up_again || v->missed || watcher_->has_deferred(v.get()) ||
+                            std::find(lost.begin(), lost.end(), v->uuid) != lost.end();
+        const uint64_t g = behind ? v->generation.load() : gen[v->id];
         uint64_t version = 0, live = 0;
         bool sparse = false;
         {
@@ -325,30 +338,46 @@ void Daemon::maintain(bool final) {
 }
 
 void Daemon::retire(Volume* v) {
+    log(v, "том отмонтирован");
     v->state = VolState::Removed;
     if (!slots_[v->id].busy) maint_.start([v] { v->drop(); });  // занятый освободит task_done
+    const bool last = std::none_of(volumes.begin(), volumes.end(), [&](const std::unique_ptr<Volume>& o) {
+        return o->uuid == v->uuid && o->state != VolState::Removed;
+    });
+    if (last) {
+        watcher_->unwatch(v->uuid);
+        watch_failed_.erase(v->uuid);
+    }
 }
 
 void Daemon::mounts_changed() {
     mounts_ = read_mountinfo();
-    // Пропавшие точки монтирования томов и вложенные в них подтома
+    // ФС могли размонтировать и тут же смонтировать снова: таблица монтирования та же, а метки fanotify
+    // уже нет, и изменения между ними пропущены. Такие тома открываются заново — с догоном.
+    const std::vector<FsUuid> lost = watcher_->lost();
+    bool nested_lost = false;
     for (auto& v : volumes) {
         if (v->state == VolState::Removed) continue;
-        bool still = false;
-        if (slots_[v->id].from_mount) {
-            for (const auto& m : mounts_) still |= m.mountpoint == v->path && m.fstype == "btrfs";
-        } else {
-            FsStat st;
-            still = stat_at(AT_FDCWD, v->path.c_str(), st) && st.exists && st.dev == v->dev;
-        }
+        bool still = std::find(lost.begin(), lost.end(), v->uuid) == lost.end() && v->open_root();
+        if (still && slots_[v->id].from_mount)
+            still = std::any_of(mounts_.begin(), mounts_.end(), [&](const MountInfo& m) {
+                return m.mountpoint == v->path && m.fstype == "btrfs";
+            });
         if (!still) {
-            log(v.get(), "том отмонтирован");
+            nested_lost |= !slots_[v->id].from_mount;
             retire(v.get());
+        } else if (v->missed.exchange(false)) {
+            schedule(v.get(), Task::CatchUp);
         }
     }
     discover();
+    std::vector<Volume*> ready;  // add_nested добавляет тома — обходить volumes нельзя
     for (auto& v : volumes)
-        if (v->state == VolState::Ready && !apply_mountpoints(v.get())) mounts_timer_.start();
+        if (v->state == VolState::Ready) ready.push_back(v.get());
+    for (Volume* v : ready) {
+        if (!apply_mountpoints(v)) mounts_timer_.start();
+        if (nested_lost && v->privileged) add_nested(v);  // вложенный подтом могли переименовать
+    }
     server_->notify_changed();
 }
 
